@@ -167,6 +167,7 @@ jest.mock('../../src/api/transport', () => {
 
 import { MyNestPlatform } from '../../src/platform'
 import { PAGERDUTY_STARTUP_LOG } from '../../src/nest-signals'
+import { PagerDutySignals } from '../../src/pagerduty-signals'
 
 const sqlite = typeof process.getBuiltinModule === 'function'
   ? process.getBuiltinModule('node:sqlite') as typeof Sqlite | undefined
@@ -1193,7 +1194,7 @@ describe('MyNestPlatform', () => {
       expect(startupLines()).toEqual([])
     })
 
-    it('logs the startup line once and writes every signal clear at startup', async () => {
+    it('logs the startup line once and writes every signal once Nest answers', async () => {
       await launch({ pagerdutySignals: true })
       flushSync()
 
@@ -1250,13 +1251,59 @@ describe('MyNestPlatform', () => {
       }
       await launch({ pagerdutySignals: true })
 
-      // Written before the first request, so homebridge-pagerduty lists the plugin.
-      expect(readSignals()).toEqual({ 'auth-failed': 0, 'alarm-feed-stale': 0 })
+      // No signal's state is known yet, so nothing is written.
+      expect(existsSync(storeDir())).toBe(false)
 
       await jest.advanceTimersByTimeAsync(5 * 60_000)
 
-      expect(readSignals()).toEqual({ 'auth-failed': 0, 'alarm-feed-stale': 1 })
+      expect(readSignals()).toEqual({ 'alarm-feed-stale': 1 })
       expect(log.errors.join('\n')).not.toMatch(/sign-in was rejected/)
+    })
+
+    describe('after a restart with a page still open', () => {
+      /** Leaves a signal active in the store, as the previous run would have. */
+      function leaveActive(signal: string): void {
+        const previousRun = new PagerDutySignals({ plugin: 'homebridge-mynest', storagePath, log: { warn: jest.fn() } })
+        previousRun.write(signal, { active: true, severity: 'error', summary: 'Left open by the previous run' })
+        previousRun.close()
+      }
+
+      /** Every active value this run wrote for one signal, in order. */
+      function writtenActive(writeSpy: jest.SpiedFunction<PagerDutySignals['write']>, signal: string): boolean[] {
+        return writeSpy.mock.calls.filter(([name]) => name === signal).map(([, state]) => state.active)
+      }
+
+      it('keeps auth-failed open when Nest still refuses the token', async () => {
+        leaveActive('auth-failed')
+        const writeSpy = jest.spyOn(PagerDutySignals.prototype, 'write')
+        pendingStartFailures.push(new AuthenticationError('missing user credentials', { status: 400 }))
+        await launch({ pagerdutySignals: true })
+
+        expect(writtenActive(writeSpy, 'auth-failed')).toEqual([true])
+        expect(readSignals()['auth-failed']).toBe(1)
+      })
+
+      it('keeps alarm-feed-stale open while startup keeps failing', async () => {
+        leaveActive('alarm-feed-stale')
+        const writeSpy = jest.spyOn(PagerDutySignals.prototype, 'write')
+        for (let attempt = 0; attempt < 50; attempt++) {
+          pendingStartFailures.push(new NetworkError('Could not reach Nest'))
+        }
+        await launch({ pagerdutySignals: true })
+        await jest.advanceTimersByTimeAsync(5 * 60_000)
+
+        expect(writtenActive(writeSpy, 'alarm-feed-stale')).not.toContain(false)
+        expect(readSignals()['alarm-feed-stale']).toBe(1)
+      })
+
+      it('clears both once Nest answers', async () => {
+        leaveActive('auth-failed')
+        leaveActive('alarm-feed-stale')
+        await launch({ pagerdutySignals: true })
+        flushSync()
+
+        expect(readSignals()).toEqual({ 'smoke': 0, 'co': 0, 'alarm-feed-stale': 0, 'auth-failed': 0 })
+      })
     })
 
     it('raises auth-failed when the configuration is unusable', async () => {
