@@ -794,10 +794,10 @@ class MyNestPlatform {
         const { Categories } = this.api.hap;
         switch (kind) {
             case 'thermostat':
-                return 9 /* Categories.THERMOSTAT */;
+                return Categories.THERMOSTAT;
             case 'protect':
             case 'temperature_sensor':
-                return 10 /* Categories.SENSOR */;
+                return Categories.SENSOR;
             default: {
                 const exhaustive = kind;
                 return exhaustive;
@@ -1037,7 +1037,7 @@ class MyNestPlatform {
     }
     #publishGlobalEco() {
         const uuid = this.api.hap.uuid.generate(`${settings_1.UUID_PREFIX}${settings_1.GLOBAL_ECO_DEVICE_ID}`);
-        const category = 8 /* this.api.hap.Categories.SWITCH */;
+        const category = this.api.hap.Categories.SWITCH;
         const displayName = settings_1.GLOBAL_ECO_DISPLAY_NAME;
         const context = {
             deviceId: settings_1.GLOBAL_ECO_DEVICE_ID,

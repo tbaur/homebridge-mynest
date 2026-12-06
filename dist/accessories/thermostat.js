@@ -403,7 +403,7 @@ class ThermostatAccessory extends base_1.NestAccessory {
     /** Permissions for a control this plugin does not act on (display units). */
     #readOnlyPerms() {
         const { Perms: perms } = this.platform.api.hap;
-        return ["pr" /* perms.PAIRED_READ */, "ev" /* perms.NOTIFY */];
+        return [perms.PAIRED_READ, perms.NOTIFY];
     }
     /** Which modes this thermostat's equipment can actually deliver. */
     #supportedTargetStates() {
