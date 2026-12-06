@@ -106,12 +106,10 @@ describe('NestSignals', () => {
     expect(writer.latest.get('alarm-feed-stale')?.active).toBe(true)
   })
 
-  it('writes auth-failed and alarm-feed-stale clear at start, but not smoke or co', () => {
+  it('writes nothing at start, so a restart cannot resolve a page that is still needed', () => {
     signals.start()
 
-    expect([...writer.latest.keys()].sort()).toEqual(['alarm-feed-stale', 'auth-failed'])
-    expect(writer.latest.get('auth-failed')?.active).toBe(false)
-    expect(writer.latest.get('alarm-feed-stale')?.active).toBe(false)
+    expect(writer.latest.size).toBe(0)
   })
 
   it('does not clear auth-failed when start runs after a stop', () => {

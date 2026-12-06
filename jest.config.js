@@ -99,8 +99,9 @@ module.exports = {
       lines: 96,
       statements: 96,
     },
-    // Copied unchanged from homebridge-pagerduty's docs/SIGNALS-AGENT.md, so its
-    // schema-failure cleanup branch cannot be restructured to be reachable.
+    // Copied unchanged from homebridge-pagerduty's docs/SIGNALS-AGENT.md, so the
+    // guard catch blocks in write and clearExcept, which nothing inside them can
+    // reach, cannot be restructured.
     './src/pagerduty-signals.ts': {
       branches: 85,
       functions: 100,
