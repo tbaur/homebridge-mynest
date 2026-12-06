@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here. From the first release onward, [release-please](https://github.com/googleapis/release-please) owns this file — do not hand-edit version headings after `0.1.0` ships.
 
+## [3.0.2](https://github.com/tbaur/homebridge-mynest/compare/v3.0.1...v3.0.2) (2026-12-06)
+
+
+### Bug Fixes
+
+* keep a PagerDuty page open when Homebridge restarts ([#96](https://github.com/tbaur/homebridge-mynest/issues/96)) ([3f8fe15](https://github.com/tbaur/homebridge-mynest/commit/3f8fe152485773e7b429438a7b1f57043a3f10b5))
+
 ## [3.0.1](https://github.com/tbaur/homebridge-mynest/compare/v3.0.0...v3.0.1) (2026-11-22)
 
 
