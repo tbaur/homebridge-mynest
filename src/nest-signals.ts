@@ -81,20 +81,18 @@ export class NestSignals {
   }
 
   /**
-   * Write auth-failed and alarm-feed-stale clear, and start the alarm feed grace.
+   * Start the alarm feed grace. Does not write.
    *
-   * Call once, before the first request. The write lists this plugin in
-   * homebridge-pagerduty even if Nest never answers, and the grace timer pages
-   * for a feed that is already down at launch. Smoke and CO wait for a fresh
-   * feed, so a restart cannot clear a real alarm.
+   * Call once, before the first request, so the grace timer pages for a feed
+   * that is already down at launch. Every signal waits until its state is
+   * known: writing one clear here would resolve a page that the previous run
+   * left open, and the next failure would open a new one.
    */
   start(): void {
     if (this.#isClosed || this.#hasStarted || this.#hasStopped) {
       return
     }
     this.#hasStarted = true
-    this.#writeAuthFailedClear()
-    this.#writeFeedStale(false)
     this.#armStaleTimer()
   }
 

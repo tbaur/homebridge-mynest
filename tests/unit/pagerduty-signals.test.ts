@@ -7,7 +7,7 @@
  * @fileoverview The copied signal-store writer, against a real SQLite file.
  */
 
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type * as Sqlite from 'node:sqlite'
@@ -115,5 +115,138 @@ describeWithSqlite('PagerDutySignals', () => {
     expect(existsSync(storeDir())).toBe(false)
     expect(warn).toHaveBeenCalledTimes(1)
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('Node 22.13'))
+  })
+
+  describe('revision 2', () => {
+    /** `<signal> <active> <summary>` for every row. */
+    const rowLines = (): string[] => readRows().map((row) => `${row.signal} ${row.active} ${row.summary}`)
+
+    /** The same writer, typed loosely, to pass what a JavaScript caller could. */
+    const loose = (): { write(signal: unknown, state: unknown): void } =>
+      signals as unknown as { write(signal: unknown, state: unknown): void }
+
+    afterEach(() => {
+      jest.useRealTimers()
+    })
+
+    it('retries writes that failed while another connection held the store, with one retry and one warning', () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate', 'clearImmediate'] })
+      signals.write('smoke', { active: false, severity: 'critical', summary: 'Smoke' })
+      const other = new sqlite!.DatabaseSync(storeFile())
+      other.exec('BEGIN IMMEDIATE')
+
+      signals.write('co', { active: true, severity: 'critical', summary: 'CO' })
+      signals.write('auth-failed', { active: true, severity: 'error', summary: 'Stopped' })
+      other.exec('COMMIT')
+      other.close()
+      expect(rowLines()).toEqual(['smoke 0 Smoke'])
+      expect(warn).toHaveBeenCalledTimes(1)
+
+      jest.advanceTimersByTime(5_000)
+
+      expect(rowLines()).toEqual(['auth-failed 1 Stopped', 'co 1 CO', 'smoke 0 Smoke'])
+    })
+
+    it('retries when the store file is not a database, once it is replaced', () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate', 'clearImmediate'] })
+      mkdirSync(interfaceDir(), { recursive: true, mode: 0o700 })
+      writeFileSync(storeFile(), 'not a database '.repeat(100), { mode: 0o600 })
+
+      signals.write('smoke', { active: true, severity: 'critical', summary: 'Smoke' })
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('trying again'))
+
+      rmSync(storeFile())
+      jest.advanceTimersByTime(5_000)
+
+      expect(rowLines()).toEqual(['smoke 1 Smoke'])
+    })
+
+    it('warns once for each signal it cannot write, and writes the rest', () => {
+      signals.write('Bad Name', { active: true, severity: 'critical', summary: 'x' })
+      loose().write('co', { active: true, severity: 'urgent', summary: 'CO' })
+      signals.write('Bad Name', { active: true, severity: 'critical', summary: 'x' })
+      signals.write('smoke', { active: true, severity: 'critical', summary: 'Smoke' })
+
+      expect(warn).toHaveBeenCalledTimes(2)
+      expect(warn).toHaveBeenNthCalledWith(1, expect.stringContaining('"Bad Name"'))
+      expect(warn).toHaveBeenNthCalledWith(2, expect.stringContaining('co'))
+      expect(rowLines()).toEqual(['smoke 1 Smoke'])
+    })
+
+    it('writes the signal name for an empty or missing summary, reads active as truthy, and never throws', () => {
+      signals.write('smoke', { active: true, severity: 'critical', summary: '' })
+      expect(() => loose().write('co', { active: 1, severity: 'critical' })).not.toThrow()
+      expect(() => loose().write('auth-failed', undefined)).not.toThrow()
+      expect(() => loose().write(42, { active: true, severity: 'error', summary: 'x' })).not.toThrow()
+
+      expect(rowLines()).toEqual(['co 1 co', 'smoke 1 smoke'])
+      expect(warn).toHaveBeenCalledTimes(2)
+    })
+
+    it('cuts a long summary at 1024 UTF-16 units without splitting a character', () => {
+      signals.write('smoke', { active: true, severity: 'critical', summary: `${'a'.repeat(1023)}🔥 and more` })
+
+      expect(readRows()[0]?.summary).toBe('a'.repeat(1023))
+    })
+
+    it('turns itself off with one warning when the plugin name is not a package name', () => {
+      const misnamed = new PagerDutySignals({ plugin: 'Homebridge-MyNest', storagePath, log: { warn } })
+      misnamed.write('smoke', { active: true, severity: 'critical', summary: 'Smoke' })
+      misnamed.write('co', { active: true, severity: 'critical', summary: 'CO' })
+      misnamed.close()
+
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('not an npm package name'))
+      expect(readdirSync(storagePath)).toEqual([])
+    })
+
+    it('writes every signal again into a store that was deleted while it ran', () => {
+      signals.write('smoke', { active: true, severity: 'critical', summary: 'Smoke' })
+      rmSync(storeDir(), { recursive: true })
+
+      signals.write('co', { active: true, severity: 'critical', summary: 'CO' })
+
+      expect(rowLines()).toEqual(['co 1 CO', 'smoke 1 Smoke'])
+    })
+
+    it('clearExcept resolves an active signal that this run wrote and no longer lists', () => {
+      signals.write('smoke', { active: true, severity: 'critical', summary: 'Smoke' })
+      signals.write('co', { active: true, severity: 'critical', summary: 'CO' })
+      signals.clearExcept(['co'])
+
+      expect(rowLines()).toEqual(['co 1 CO', 'smoke 0 Smoke'])
+    })
+
+    it('clearExcept resolves, after a restart, the active signals that are not listed', () => {
+      signals.write('smoke', { active: true, severity: 'critical', summary: 'Smoke' })
+      signals.write('co', { active: true, severity: 'critical', summary: 'CO' })
+      signals.close()
+
+      signals = new PagerDutySignals({ plugin: PLUGIN_NAME, storagePath, log: { warn } })
+      signals.clearExcept(['co'])
+
+      expect(rowLines()).toEqual(['co 1 CO', 'smoke 0 Smoke'])
+      expect(warn).not.toHaveBeenCalled()
+    })
+
+    it('clearExcept retries when it could not read the store, and never creates one', () => {
+      signals.clearExcept([])
+      expect(existsSync(storeDir())).toBe(false)
+
+      signals.write('smoke', { active: true, severity: 'critical', summary: 'Smoke' })
+      signals.close()
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate', 'clearImmediate'] })
+      chmodSync(storeFile(), 0o000)
+      signals = new PagerDutySignals({ plugin: PLUGIN_NAME, storagePath, log: { warn } })
+
+      signals.clearExcept([])
+      chmodSync(storeFile(), 0o600)
+      expect(rowLines()).toEqual(['smoke 1 Smoke'])
+
+      jest.advanceTimersByTime(5_000)
+
+      expect(rowLines()).toEqual(['smoke 0 Smoke'])
+      expect(warn).toHaveBeenCalledTimes(1)
+    })
   })
 })
