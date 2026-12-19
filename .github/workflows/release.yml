@@ -48,7 +48,7 @@ jobs:
     steps:
       - name: Run release-please
         id: release
-        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5
+        uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
         with:
           token: ${{ github.token }}
           config-file: release-please-config.json
@@ -71,23 +71,38 @@ jobs:
       id-token: write        # OIDC trusted publishing + npm provenance
     steps:
       - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ github.event.release.tag_name || github.ref }}
 
+      # No dependency cache in this job. It holds id-token: write, and test.yml
+      # writes the cache while running install scripts. `npm install -g` below
+      # has no lockfile, so a poisoned cache could swap the npm that publishes.
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.x
           registry-url: 'https://registry.npmjs.org'
-          cache: 'npm'
 
-      # Trusted Publishing (tokenless OIDC) requires a recent npm release.
+      # Trusted Publishing (tokenless OIDC) requires a recent npm release. Pinned
+      # rather than @latest: this job holds id-token: write, so an unpinned CLI
+      # would let a compromised npm release publish as us. Bump deliberately.
       - name: Upgrade npm
-        run: npm install -g npm@latest
+        run: npm install -g npm@12.2.3
 
+      # --ignore-scripts because this job holds id-token: write (npm publish
+      # authority). A dependency install script would otherwise run arbitrary
+      # code in the one job that can publish. `npm publish` still runs this
+      # package's own prepublishOnly.
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
+
+      # The release gate for runtime advisories. The same audit runs on every
+      # PR, but an advisory can be published between the merge and the
+      # release, and this step is what stops that release.
+      - name: Audit runtime dependencies
+        run: npm audit --omit=dev --audit-level=moderate
 
       # clean first so a stale committed dist artifact cannot be published in
       # place of a file the current source no longer emits.
