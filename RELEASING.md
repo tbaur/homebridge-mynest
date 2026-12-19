@@ -44,7 +44,7 @@ This gate arrived with GitHub's [bot-created pull requests change](https://githu
 
 - **Require a pull request before merging** (0 required approvals) — keeps direct pushes off `main` without blocking a solo maintainer.
 - **Block force-pushes and deletions.**
-- **No required status checks.** The Tests workflow runs on every code PR and is visible there, but it is intentionally *not* a hard merge gate. The Release PR's own checks are held for approval, so a required check there would sit unresolved until someone approves it. The `publish` job re-runs build → lint → test before `npm publish`, so releases are still gated on a green build.
+- **`main` is protected** by the repository ruleset `main` (Settings → Rules → Rulesets): a PR is required (0 approvals) and merged by squash, force-pushes and deletions are blocked, and five checks from GitHub Actions must pass before a PR can merge: `test (22.x)`, `test (24.x)`, `test (26.x)`, `security` and `scan-pr / osv-scan`. The branch does not have to be up to date with `main` first. Nobody is on the bypass list, so a red check cannot be merged past, by the maintainer either. Renaming one of those jobs means updating the ruleset in the same change, or every PR waits on a check that never reports. A Release PR's checks are held until someone approves them, so it cannot merge before they pass. The `publish` job re-runs the runtime audit, build, lint and test before `npm publish`, so nothing ships untested.
 
 ## Publishing authentication
 
