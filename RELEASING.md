@@ -18,7 +18,25 @@ Releases are fully automated with [release-please](https://github.com/googleapis
 
 3. The **Tests** workflow runs on the PR (matrix: Node 22 and 24 — the versions Homebridge 2 supports — plus a typecheck, a committed-`dist` drift check, and a security audit). The PR is squash-merged to `main`.
 4. **release-please** opens or updates a **Release PR** titled `chore(main): release X.Y.Z`.
-5. Merging the Release PR triggers `release.yml`, which creates the `vX.Y.Z` tag, publishes a GitHub Release, and runs `npm publish` with provenance on Node 24.
+5. Merging the Release PR triggers `release.yml`, which creates the `vX.Y.Z` tag, publishes a GitHub Release, and runs the `build`, `verify` and `publish` jobs described in [Release jobs](#release-jobs).
+
+## Release jobs
+
+A release runs in three jobs in `release.yml`, so that no development tool runs where it could change or publish the package:
+
+- **`build`** installs with `--ignore-scripts`, audits the runtime dependencies, builds with `tsc`, checks the build against the committed `dist/`, and packs the tarball. Only npm and the TypeScript compiler run here. The `dist/` check makes the published files exactly the ones in git.
+- **`verify`** runs the code checks and the tests on the same commit. It cannot publish and never touches the tarball.
+- **`publish`** downloads that tarball and publishes it with provenance. It is the only job with `id-token: write`, and publishing a tarball runs none of the package's scripts.
+
+`publish` runs only when `build` and `verify` both pass. The runtime audit in `build` is what stops a release when an advisory was published between the merge and the release.
+
+### If a release job fails
+
+release-please has already tagged `vX.Y.Z` and published the GitHub Release by the time these jobs run, so a failure leaves a release that never reached npm. The likeliest cause is the runtime audit, when an advisory was published after the Release PR merged.
+
+1. Fix the cause on a branch. For an advisory, bump the affected runtime dependency. Dependabot's `fix:` prefix does this on its own.
+2. Merge it. release-please opens the next Release PR, `vX.Y.Z+1`, and that release publishes normally.
+3. Edit the GitHub Release for `vX.Y.Z` to say it was never published to npm. Do not delete or move the tag: release-please reads it.
 
 ## Approve the Release PR checks
 
