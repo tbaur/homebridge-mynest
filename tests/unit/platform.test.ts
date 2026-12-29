@@ -139,7 +139,7 @@ jest.mock('../../src/api/transport', () => {
           options.onBuckets(restBuckets)
         }),
         stop: jest.fn(),
-        updateThermostatSettings: jest.fn(async () => undefined),
+        updateThermostatSettings: jest.fn(async (build: () => unknown) => build()),
         updateEcoMode: jest.fn(async () => undefined),
       }
       Object.defineProperty(this, 'status', {
@@ -159,8 +159,8 @@ jest.mock('../../src/api/transport', () => {
       return true
     }
 
-    updateThermostatSettings(write: unknown): Promise<void> {
-      return harness.updateThermostatSettings(write)
+    updateThermostatSettings(build: () => unknown, isUrgent: boolean): Promise<unknown> {
+      return harness.updateThermostatSettings(build, isUrgent)
     }
 
     updateEcoMode(resourceId: string, ecoOn: boolean): Promise<void> {
@@ -321,7 +321,7 @@ describe('MyNestPlatform', () => {
     const platform = await launch({ allowThermostatControl: false })
     const write = await platform.applyThermostatWrite(
       THERMOSTAT_ID,
-      { mode: 'heat', targetTemperatureC: 21, targetTemperatureLowC: 21, targetTemperatureHighC: 26 },
+      () => ({ mode: 'heat', targetTemperatureC: 21, targetTemperatureLowC: 21, targetTemperatureHighC: 26 }),
       { targetTemperatureC: 22 },
       platform.currentRequest(),
     )
@@ -334,7 +334,7 @@ describe('MyNestPlatform', () => {
     const platform = await launch({ allowThermostatControl: true })
     const write = await platform.applyThermostatWrite(
       THERMOSTAT_ID,
-      { mode: 'heat', targetTemperatureC: 21, targetTemperatureLowC: 21, targetTemperatureHighC: 26 },
+      () => ({ mode: 'heat', targetTemperatureC: 21, targetTemperatureLowC: 21, targetTemperatureHighC: 26 }),
       { targetTemperatureC: 22 },
       platform.currentRequest(),
     )
@@ -344,7 +344,7 @@ describe('MyNestPlatform', () => {
       mode: 'heat',
       targetTemperatureHeatC: 22,
     }))
-    expect(harness.updateThermostatSettings).toHaveBeenCalledWith(write)
+    expect(harness.updateThermostatSettings).toHaveBeenCalledWith(expect.any(Function), false)
   })
 
   it('publishes a global Eco switch when enabled', async () => {

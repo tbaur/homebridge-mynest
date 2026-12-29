@@ -84,8 +84,8 @@ jest.mock('../../src/api/transport', () => {
       return !outdated.includes(resourceId)
     }
 
-    updateThermostatSettings(): Promise<void> {
-      return Promise.resolve()
+    updateThermostatSettings(build: () => unknown): Promise<unknown> {
+      return Promise.resolve(build())
     }
 
     updateEcoMode(): Promise<void> {
@@ -671,9 +671,10 @@ describe('MyNestPlatform lifecycle', () => {
             return new Promise<void>((resolve) => { waiting.push(resolve) })
           })
         jest.spyOn(transportModule.NestTransport.prototype, 'updateThermostatSettings')
-          .mockImplementation(({ resourceId, clearEco }) => {
-            sent.push(`${resourceId} temperature${clearEco ? ' + eco off' : ''}`)
-            return Promise.resolve()
+          .mockImplementation((build) => {
+            const write = build()
+            sent.push(`${write.resourceId} temperature${write.clearEco ? ' + eco off' : ''}`)
+            return Promise.resolve(write)
           })
         const ecoSwitch = cachedEcoSwitch(false)
         await launch([ecoSwitch], CONTROL)

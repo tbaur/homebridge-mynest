@@ -26,6 +26,7 @@ import {
   SESSION_EXPIRY_MARGIN_MS,
   SESSION_REJECT_GRACE_MS,
   SESSION_RENEWAL_RETRY_MS,
+  WRITE_HEAD_START_MS,
   resolveEndpoints,
 } from '../../../src/settings'
 import { AuthenticationError, RateLimitError } from '../../../src/errors'
@@ -479,14 +480,14 @@ describe('NestTransport', () => {
     const { transport, log } = createTransport({ fetchImpl: fetch })
     await transport.start()
 
-    await transport.updateThermostatSettings({
+    await transport.updateThermostatSettings(() => ({
       resourceId: 'DEVICE_ABC',
       mode: 'heat',
       targetTemperatureHeatC: 22,
       targetTemperatureCoolC: 27,
       standbyMode: 'heat',
       clearEco: false,
-    })
+    }), false)
 
     expect(batchCalls).toHaveLength(1)
     expect(batchCalls[0]).toContain('/nestlabs.gateway.v1.TraitBatchApi/BatchUpdateState')
@@ -508,14 +509,14 @@ describe('NestTransport', () => {
     const { transport, log } = createTransport({ fetchImpl: fetch })
     await transport.start()
 
-    await expect(transport.updateThermostatSettings({
+    await expect(transport.updateThermostatSettings(() => ({
       resourceId: 'DEVICE_ABC',
       mode: 'heat',
       targetTemperatureHeatC: 22,
       targetTemperatureCoolC: 27,
       standbyMode: 'heat',
       clearEco: false,
-    })).rejects.toThrow(/503/)
+    }), false)).rejects.toThrow(/503/)
 
     expect(log.warns.join('\n')).not.toMatch(/BatchUpdateState failed/)
     transport.stop()
@@ -1143,7 +1144,7 @@ describe('NestTransport loop recovery', () => {
         await transport.start()
         attempts.isDown = true
         clock.advance(RENEWAL_DUE_MS)
-        await waitUntil(() => attempts.count > 0)
+        await waitUntil(() => log.warns.some((line) => line.includes('Could not renew')))
         const before = counts.subscribe
         await waitUntil(() => counts.subscribe >= before + 5)
 
@@ -1374,8 +1375,12 @@ describe('NestTransport loop recovery', () => {
       const olderOutcome = older.then(() => 'sent', (error: unknown) => String(error))
       await waitUntil(() => attempts.length === 1)
       await waitUntil(() => false, 5)
-      await transport.updateEcoMode('DEVICE_0001', false)
+      const endOlderBackoff = endBackoff
+      const newer = transport.updateEcoMode('DEVICE_0001', false)
+      // The newer one gives the older one a head start, which passes in vain.
       endBackoff()
+      await newer
+      endOlderBackoff()
 
       expect(await olderOutcome).toMatch(/replaced by a newer change/)
       expect(accepted).toEqual(['eco OFF'])
@@ -1405,18 +1410,125 @@ describe('NestTransport loop recovery', () => {
       const older = transport.updateEcoMode('DEVICE_0001', true)
       const olderOutcome = older.then(() => 'sent', (error: unknown) => String(error))
       await waitUntil(() => attempts.length === 1)
-      await transport.updateThermostatSettings({
+      await transport.updateThermostatSettings(() => ({
         resourceId: 'DEVICE_0001',
         mode: 'heat',
         targetTemperatureHeatC: 22,
         targetTemperatureCoolC: 27,
         standbyMode: 'heat',
         clearEco: true,
-      })
+      }), false)
       transport.stop()
 
       expect(accepted).toEqual(['eco OFF + target_temperature_settings'])
       expect(await olderOutcome).toMatch(/replaced by a newer change/)
+    })
+
+    describe('when both are on their way at the same time', () => {
+      const heat = (heatC: number, mode: 'heat' | 'off' = 'heat') => () => ({
+        resourceId: 'DEVICE_0001',
+        mode,
+        targetTemperatureHeatC: heatC,
+        targetTemperatureCoolC: 27,
+        standbyMode: 'heat' as const,
+        clearEco: true,
+      })
+
+      /** Writes wait until the test accepts them, and a head start until the test ends it. */
+      async function startHeld() {
+        const { fetch: base } = routedFetch({})
+        const open: Array<{ accept: () => void, isEnded: () => boolean }> = []
+        const fetch = (async (url: unknown, init: RequestInit = {}) => {
+          if (!String(url).includes('BatchUpdateState')) {
+            return base(String(url), init)
+          }
+          return new Promise<Response>((resolve, reject) => {
+            init.signal?.addEventListener('abort', () => reject(new Error('aborted')))
+            open.push({
+              accept: () => resolve(new Response(new Uint8Array(), { status: 200 })),
+              isEnded: () => init.signal?.aborted === true,
+            })
+          })
+        }) as unknown as FetchLike
+        const { transport } = createTransport({ fetchImpl: fetch })
+        await transport.start()
+        const headStarts: Array<() => void> = []
+        retryMock.sleep.mockImplementation((ms: number, signal?: AbortSignal) => new Promise<void>((resolve) => {
+          if (ms === WRITE_HEAD_START_MS) {
+            headStarts.push(resolve)
+          }
+          signal?.addEventListener('abort', () => resolve())
+        }))
+        const settle = (): Promise<void> => waitUntil(() => false, 5)
+        await settle()
+        return { transport, open, headStarts, settle }
+      }
+
+      it('lets the older one finish first', async () => {
+        const { transport, open, settle } = await startHeld()
+
+        const older = transport.updateThermostatSettings(heat(22), false)
+        const newer = transport.updateThermostatSettings(heat(23), false)
+        await settle()
+        expect(open).toHaveLength(1)
+        open[0]?.accept()
+        await older
+        await settle()
+        expect(open).toHaveLength(2)
+        open[1]?.accept()
+
+        await expect(newer).resolves.toMatchObject({ targetTemperatureHeatC: 23 })
+        transport.stop()
+      })
+
+      it('takes the place of an older one that hangs', async () => {
+        const { transport, open, headStarts, settle } = await startHeld()
+
+        const older = transport.updateThermostatSettings(heat(22), false).catch(String)
+        const newer = transport.updateThermostatSettings(heat(23), false)
+        await settle()
+        headStarts[0]?.()
+        await settle()
+        open[1]?.accept()
+
+        await expect(newer).resolves.toBeDefined()
+        expect(await older).toMatch(/replaced by a newer change/)
+        transport.stop()
+      })
+
+      it('does not wait with an Off', async () => {
+        const { transport, open, settle } = await startHeld()
+
+        const older = transport.updateThermostatSettings(heat(22), false).catch(String)
+        const waiting = transport.updateThermostatSettings(heat(23), false).catch(String)
+        const off = transport.updateThermostatSettings(heat(23, 'off'), true)
+        await settle()
+        expect(open).toHaveLength(2)
+        open[1]?.accept()
+
+        await expect(off).resolves.toMatchObject({ mode: 'off' })
+        expect(await older).toMatch(/replaced by a newer change/)
+        expect(await waiting).toMatch(/replaced by a newer change/)
+        transport.stop()
+      })
+
+      it('never ends an Off for an Eco change, however long it takes', async () => {
+        const { transport, open, headStarts, settle } = await startHeld()
+
+        const off = transport.updateThermostatSettings(heat(22, 'off'), true)
+        const eco = transport.updateEcoMode('DEVICE_0001', true)
+        await settle()
+        expect(headStarts).toHaveLength(0)
+        expect(open).toHaveLength(1)
+        expect(open[0]?.isEnded()).toBe(false)
+        open[0]?.accept()
+        await expect(off).resolves.toMatchObject({ mode: 'off' })
+        await settle()
+        open[1]?.accept()
+
+        await expect(eco).resolves.toBeUndefined()
+        transport.stop()
+      })
     })
 
     it('leaves writes to another thermostat, to another setting, or of the same value alone', async () => {
@@ -1439,24 +1551,24 @@ describe('NestTransport loop recovery', () => {
       const writes = [
         transport.updateEcoMode('DEVICE_0001', true),
         transport.updateEcoMode('DEVICE_0002', true),
-        transport.updateThermostatSettings({
+        transport.updateThermostatSettings(() => ({
           resourceId: 'DEVICE_0001',
           mode: 'heat',
           targetTemperatureHeatC: 22,
           targetTemperatureCoolC: 27,
           standbyMode: 'heat',
           clearEco: false,
-        }),
+        }), false),
         // A scene that turns Eco off and sets a temperature says "Eco off" twice.
         transport.updateEcoMode('DEVICE_0003', false),
-        transport.updateThermostatSettings({
+        transport.updateThermostatSettings(() => ({
           resourceId: 'DEVICE_0003',
           mode: 'heat',
           targetTemperatureHeatC: 22,
           targetTemperatureCoolC: 27,
           standbyMode: 'heat',
           clearEco: true,
-        }),
+        }), false),
       ]
       await waitUntil(() => false, 5)
       release()

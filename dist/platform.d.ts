@@ -42,11 +42,13 @@ export declare class MyNestPlatform implements DynamicPlatformPlugin {
      * HomeKit presentation without guessing at HVAC writes. The accessory logs
      * the user-facing success / ignore line.
      *
+     * @param readState The state to change. Read again each time the write goes
+     *   out, see {@link NestTransport.updateThermostatSettings}.
      * @param request The HomeKit request the change came with, from
      *   {@link currentRequest}.
      * @returns The write that was sent, or `null` when control is off.
      */
-    applyThermostatWrite(deviceId: string, state: ThermostatState, patch: SetpointPatch, request: number): Promise<ThermostatSetpointWrite | null>;
+    applyThermostatWrite(deviceId: string, readState: () => ThermostatState, patch: SetpointPatch, request: number): Promise<ThermostatSetpointWrite | null>;
     /**
      * Set Eco on one thermostat via Nest BatchUpdateState.
      *

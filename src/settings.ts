@@ -153,6 +153,15 @@ export const BATCH_UPDATE_TIMEOUT_MS = 30_000
 export const THERMOSTAT_WRITE_ECHO_MAX_MS = 60_000
 
 /**
+ * How long a newer thermostat write waits for an older one to finish before it
+ * takes its place.
+ *
+ * Long enough for a normal answer, so quick changes all land, in order. An older
+ * write that takes longer is likely to hang. An "off" does not wait at all.
+ */
+export const WRITE_HEAD_START_MS = 2_000
+
+/**
  * How long to hold a REST `subscribe` long-poll open before aborting it.
  *
  * Nest parks the request until something changes, so the client decides the
@@ -332,8 +341,7 @@ export const SESSION_EXPIRY_MARGIN_MS = 10 * 60_000
  * Wait before a renewal is tried again, when it failed and the current token
  * still works.
  *
- * Each try can take a minute or more, and REST polling waits for it. Several
- * tries still fit into {@link SESSION_EXPIRY_MARGIN_MS}.
+ * Several tries still fit into {@link SESSION_EXPIRY_MARGIN_MS}.
  */
 export const SESSION_RENEWAL_RETRY_MS = 2 * 60_000
 

@@ -217,17 +217,25 @@ describe('readProtectState', () => {
     expect(state.isLinePowered).toBe(true)
   })
 
-  it('does not know whether a Protect is online while Observe is down', () => {
-    // The last word before the outage would otherwise hide a clear or an alarm
-    // that REST still reports.
-    const state = readProtectState({
-      state: observeWithProtect(),
+  it('forgets that a Protect is online while Observe is down, but not that it is offline', () => {
+    // REST keeps the last clear of a Protect that lost its power, and does not
+    // say that it is old.
+    const read = (observe: ObserveState) => readProtectState({
+      state: observe,
       resourceId: RESOURCE_ID,
       topaz: wiredTopaz,
       isFeedCurrent: { observe: false, rest: true },
-    })
+    }).isOnline
+    const offline = observeWithProtect()
+    offline.apply(decodeFrame(buildFrame([{
+      resourceId: RESOURCE_ID,
+      key: 'liveness',
+      typeName: 'weave.trait.heartbeat.LivenessTrait',
+      value: { status: 'LIVENESS_DEVICE_STATUS_UNREACHABLE' },
+    }])).traits)
 
-    expect(state.isOnline).toBeUndefined()
+    expect(read(observeWithProtect())).toBeUndefined()
+    expect(read(offline)).toBe(false)
   })
 
   it('reports battery health from Observe when REST is absent', () => {

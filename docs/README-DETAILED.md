@@ -104,13 +104,13 @@ The plugin does not invent an all-clear from unverified Observe fields.
 Every tile answers **No Response** when the plugin cannot vouch for the value, because a temperature, a mode or a smoke clear from hours ago looks the same as a current one. The one exception is a smoke or CO alarm that was already raised, see [Smoke and CO honesty](#smoke-and-co-honesty). This happens:
 
 - After a restart, until Nest has reported the device. Changes made in that time fail instead of being lost.
-- When the feed that carries the reading has been down for about five minutes, or came back without naming the device. A short drop, the half-hourly stream recycle and a session renewal are shorter, so they do not show. A device that both feeds report is read from the one that is up. A reading that only REST carries is allowed about 13 minutes without an answer from Nest, because a quiet house can go up to 8 minutes without one.
-- When Nest stops reporting the device, or reports a Protect offline.
+- When the feed that carries the reading has been down for about five minutes, or came back without naming the device, or without the mode and setpoints of a thermostat. A short drop, the half-hourly stream recycle and a session renewal are shorter, so they do not show. A device that both feeds report is read from the one that is up. A reading that only REST carries is allowed about 13 minutes without an answer from Nest, because a quiet house can go up to 8 minutes without one.
+- When Nest stops reporting the device, or reports a Protect offline. An offline Protect stays on No Response until Nest says that it is back.
 - While the plugin is stopped, because the sign-in was rejected or the config cannot be used.
 
 It clears on its own when Nest reports again. Nest takes the mode and the setpoints together, so a change is also refused while the plugin does not know the rest: a temperature while the mode is not current, because an old mode could start a system that someone has switched off, and a mode while the setpoints are not current, because old ones would overwrite the real ones. Turning a thermostat Off is always sent.
 
-A newer change does not wait for an older one that hangs. The plugin ends the older one and sends both together. If the newer change replaces the older value, HomeKit is told that the older one failed.
+Quick changes reach Nest one after another. A newer change waits at most two seconds for an older one that hangs, and Off does not wait at all. The plugin then ends the older one and sends both together. If the newer change replaces the older value, HomeKit is told that the older one failed. Switching Eco on never cancels an Off that is still on its way.
 
 A mode, setpoint or Eco change that Nest accepts is shown at once. If Nest does not report it back within a minute, the plugin logs that and goes back to what Nest reports.
 

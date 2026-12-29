@@ -139,8 +139,7 @@ class MyNestPlatform {
     /** Optional house-wide Eco switch (not a Nest device). */
     #globalEco = null;
     /**
-     * What the newest command asked of each thermostat's Eco mode, and with which
-     * HomeKit request.
+     * What the newest command asked of each thermostat's Eco mode.
      *
      * A house-wide command reaches the thermostats a few at a time, so a newer
      * command can overtake it. The older one then skips that thermostat.
@@ -878,11 +877,13 @@ class MyNestPlatform {
      * HomeKit presentation without guessing at HVAC writes. The accessory logs
      * the user-facing success / ignore line.
      *
+     * @param readState The state to change. Read again each time the write goes
+     *   out, see {@link NestTransport.updateThermostatSettings}.
      * @param request The HomeKit request the change came with, from
      *   {@link currentRequest}.
      * @returns The write that was sent, or `null` when control is off.
      */
-    async applyThermostatWrite(deviceId, state, patch, request) {
+    async applyThermostatWrite(deviceId, readState, patch, request) {
         if (!this.#config?.allowThermostatControl) {
             return null;
         }
@@ -895,12 +896,13 @@ class MyNestPlatform {
         // that asks for both, so Eco stays.
         const eco = this.#newestEcoCommand.get(deviceId);
         const isNewer = eco === undefined || request > eco.request;
-        const isEcoActive = eco?.ecoOn ? isNewer : state.isEcoActive;
+        const isEcoActive = eco?.ecoOn ? isNewer : eco?.isTaken === false || readState().isEcoActive;
+        const command = { ecoOn: false, request, isTaken: isEcoActive === false };
         if (isNewer) {
-            this.#newestEcoCommand.set(deviceId, { ecoOn: false, request });
+            this.#newestEcoCommand.set(deviceId, command);
         }
-        const write = (0, thermostat_write_1.buildThermostatSetpointWrite)((0, classify_1.toResourceId)(deviceId), { ...state, isEcoActive }, patch);
-        await transport.updateThermostatSettings(write);
+        const write = await transport.updateThermostatSettings(() => (0, thermostat_write_1.buildThermostatSetpointWrite)((0, classify_1.toResourceId)(deviceId), { ...readState(), isEcoActive }, patch), patch.mode === 'off');
+        command.isTaken = true;
         return write;
     }
     /**
@@ -916,8 +918,10 @@ class MyNestPlatform {
         if (!transport) {
             throw new errors_1.ConfigurationError('Nest transport is not running');
         }
-        this.#newestEcoCommand.set(deviceId, { ecoOn, request: this.currentRequest() });
+        const command = { ecoOn, request: this.currentRequest(), isTaken: false };
+        this.#newestEcoCommand.set(deviceId, command);
         await transport.updateEcoMode((0, classify_1.toResourceId)(deviceId), ecoOn);
+        command.isTaken = true;
         return true;
     }
     /**
@@ -956,17 +960,19 @@ class MyNestPlatform {
         }
         const request = this.currentRequest();
         for (const deviceId of deviceIds) {
-            this.#newestEcoCommand.set(deviceId, { ecoOn, request });
+            this.#newestEcoCommand.set(deviceId, { ecoOn, request, isTaken: false });
         }
         // Bounded fan-out: these are unguarded writes to a private Nest gateway.
         const results = [];
         for (let index = 0; index < deviceIds.length; index += ECO_WRITE_CONCURRENCY) {
             const batch = deviceIds.slice(index, index + ECO_WRITE_CONCURRENCY);
             results.push(...await Promise.allSettled(batch.map(async (deviceId) => {
-                if (this.#newestEcoCommand.get(deviceId)?.ecoOn !== ecoOn) {
+                const command = this.#newestEcoCommand.get(deviceId);
+                if (command?.ecoOn !== ecoOn) {
                     throw new errors_1.WriteReplacedError();
                 }
                 await transport.updateEcoMode((0, classify_1.toResourceId)(deviceId), ecoOn);
+                command.isTaken = true;
             })));
         }
         let failedCount = 0;

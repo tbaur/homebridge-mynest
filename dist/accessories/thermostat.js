@@ -49,7 +49,7 @@ class ThermostatAccessory extends base_1.NestAccessory {
     #lastEco = undefined;
     /** Changes that wait for the end of this tick, oldest first. */
     #queuedChanges = [];
-    /** The newest write that is on its way, with the state it leads to. */
+    /** The newest write that is on its way. */
     #sending = null;
     /** Last write Nest accepted but has not echoed through Observe yet. */
     #unconfirmedWrite = null;
@@ -184,7 +184,7 @@ class ThermostatAccessory extends base_1.NestAccessory {
                     resolve();
                 }
             };
-            this.#queuedChanges.push({ patch, request, settle });
+            this.#queuedChanges.push({ patch, request, settle, isTaken: false });
             if (this.#queuedChanges.length === 1) {
                 setImmediate(() => { void this.#sendQueuedChanges(); });
             }
@@ -193,15 +193,21 @@ class ThermostatAccessory extends base_1.NestAccessory {
     /**
      * Send the queued changes, on top of a write that is still on its way.
      *
-     * A write can wait half a minute for a hung request, and an "off" must not
-     * wait behind it. The new write includes what the older one asked for, and the
-     * transport ends that one. A change that it leaves out never reached Nest, so
-     * HomeKit is told that it failed.
+     * The transport lets the older write finish first, unless it hangs or the new
+     * one is an "off". It is then ended, so the new write includes what it asked
+     * for. A change that the new one leaves out never reached Nest, and HomeKit is
+     * told that it failed.
      */
     async #sendQueuedChanges() {
         const queued = this.#queuedChanges.splice(0);
         const older = this.#sending;
-        const base = older?.state ?? this.#writeBaseState();
+        const olderChanges = older?.changes ?? [];
+        // From what Nest reports now, not from when the older write started. Someone
+        // can have switched the thermostat off since.
+        const readBase = () => olderChanges
+            .filter((change) => !change.isTaken)
+            .reduce((state, change) => (0, thermostat_write_1.applyChange)(state, change.patch), this.#writeBaseState());
+        const base = readBase();
         const patch = queued.reduce((merged, change) => ({ ...merged, ...change.patch }), {});
         const refusal = this.#findRefusal(base, patch);
         if (refusal !== undefined) {
@@ -210,31 +216,37 @@ class ThermostatAccessory extends base_1.NestAccessory {
             return;
         }
         const state = (0, thermostat_write_1.applyChange)(base, patch);
-        const olderChanges = older?.changes ?? [];
         const sending = {
             changes: [...olderChanges.filter((change) => (0, thermostat_write_1.isChangeIncluded)(state, change.patch)), ...queued],
-            state,
+            next: null,
         };
-        this.#sending = sending;
-        for (const change of olderChanges) {
-            if (!sending.changes.includes(change)) {
-                this.log.debug(`${this.identity.name}: change replaced by a newer one`);
-                change.settle(this.#toHapError('SERVICE_COMMUNICATION_FAILURE'));
-            }
+        if (older) {
+            older.next = sending;
         }
+        this.#sending = sending;
         try {
-            const isSent = await this.#sendWrite(base, patch, Math.max(...queued.map((change) => change.request)));
+            const isSent = await this.#sendWrite(readBase, patch, Math.max(...queued.map((change) => change.request)));
             if (isSent) {
-                sending.changes.forEach((change) => change.settle());
+                for (const change of sending.changes) {
+                    change.isTaken = true;
+                    change.settle();
+                }
             }
             else {
                 this.#failChanges(sending.changes, 'thermostat control is off, change ignored', 'NOT_ALLOWED_IN_CURRENT_STATE');
             }
         }
         catch (error) {
-            // A newer write that took these changes over answers for them.
-            if (this.#sending === sending) {
-                this.#failChanges(sending.changes, `update failed: ${(0, sanitizers_1.sanitizeError)(error)}`);
+            const reason = `update failed: ${(0, sanitizers_1.sanitizeError)(error)}`;
+            const { next } = sending;
+            if (next) {
+                // The next write shows its own values, so nothing is taken back here.
+                this.log.debug(`${this.identity.name}: ${reason}`);
+                sending.changes.filter((change) => !next.changes.includes(change))
+                    .forEach((change) => change.settle(this.#toHapError('SERVICE_COMMUNICATION_FAILURE')));
+            }
+            else {
+                this.#failChanges(sending.changes, reason);
             }
         }
         finally {
@@ -265,16 +277,17 @@ class ThermostatAccessory extends base_1.NestAccessory {
             : 'the current setpoints are not known, so the mode was not sent';
     }
     /** @returns `false` when thermostat control is off and nothing was sent. */
-    async #sendWrite(base, patch, request) {
-        const write = await this.platform.applyThermostatWrite(this.deviceId, base, patch, request);
+    async #sendWrite(readBase, patch, request) {
+        // With Eco unknown, "Eco off" is a precaution that Nest may never echo.
+        const isEcoKnown = readBase().isEcoActive !== undefined;
+        const write = await this.platform.applyThermostatWrite(this.deviceId, readBase, patch, request);
         if (!write) {
             return false;
         }
         this.log.info(`${this.identity.name}: ${(0, thermostat_write_1.formatThermostatUpdateLog)(write)}`);
         this.#unconfirmedWrite = { write, sentAtMs: Date.now() };
         this.#startEchoTimer('change', () => { this.#unconfirmedWrite = null; });
-        // With Eco unknown, "Eco off" is a precaution that Nest may never echo.
-        if (write.clearEco && base.isEcoActive !== undefined) {
+        if (write.clearEco && isEcoKnown) {
             this.#awaitEcoEcho(false);
         }
         this.#forgetSettledWrites();

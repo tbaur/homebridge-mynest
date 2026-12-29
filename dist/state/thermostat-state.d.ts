@@ -47,8 +47,16 @@ export declare function readThermostatFromObserve(state: ObserveState, resourceI
  *
  * Used only for accounts that still report `device` and `shared` buckets. The
  * shapes are simpler here because REST already flattens Nest's indirection.
+ *
+ * REST keeps the setpoint of heat and cool in `target_temperature`, apart from
+ * the two bounds of `range`. Observe has only the two bounds, so the setpoint
+ * is put into the one that its mode runs on. Otherwise a write would send the
+ * bound of a mode that is not in use.
+ *
+ * @param lastHvacMode The mode that a thermostat which is off goes back to. REST
+ *   does not say it.
  */
-export declare function readThermostatFromRest(shared: SharedBucket | undefined, device: DeviceBucket | undefined): ThermostatState;
+export declare function readThermostatFromRest(shared: SharedBucket | undefined, device: DeviceBucket | undefined, lastHvacMode?: ThermostatState['lastHvacMode']): ThermostatState;
 /**
  * Combine both transports, letting whichever reported a field win.
  *

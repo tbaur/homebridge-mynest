@@ -172,10 +172,16 @@ export declare class NestTransport {
      * Nest's own web app uses. Callers should already have gated on
      * `allowThermostatControl`.
      *
+     * @param build Makes the write from what Nest reports now. Called again each
+     *   time it goes out, because a write can wait, or be retried half a minute
+     *   later, and someone can switch the thermostat off in between.
+     * @param isUrgent Send it now, and end an older write that contradicts it. For
+     *   an "off".
+     * @returns The write that Nest accepted.
      * @throws {WriteReplacedError} When a newer write for the same thermostat
      *   took this one's place.
      */
-    updateThermostatSettings(write: ThermostatSetpointWrite): Promise<void>;
+    updateThermostatSettings(build: () => ThermostatSetpointWrite, isUrgent: boolean): Promise<ThermostatSetpointWrite>;
     /**
      * Push Eco on/off through BatchUpdateState for one thermostat.
      *

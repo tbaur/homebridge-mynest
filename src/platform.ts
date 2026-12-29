@@ -181,6 +181,17 @@ function isParseableJson(value: string): boolean {
   }
 }
 
+interface EcoCommand {
+  readonly ecoOn: boolean
+  /** The HomeKit request it came with, see {@link MyNestPlatform.currentRequest}. */
+  readonly request: number
+  /**
+   * Whether Nest took it. An "Eco off" can end together with the change that
+   * carried it, and then the next change has to send it again.
+   */
+  isTaken: boolean
+}
+
 export class MyNestPlatform implements DynamicPlatformPlugin {
   readonly Service: typeof Service
   readonly Characteristic: typeof Characteristic
@@ -198,13 +209,12 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
   /** Optional house-wide Eco switch (not a Nest device). */
   #globalEco: GlobalEcoAccessory | null = null
   /**
-   * What the newest command asked of each thermostat's Eco mode, and with which
-   * HomeKit request.
+   * What the newest command asked of each thermostat's Eco mode.
    *
    * A house-wide command reaches the thermostats a few at a time, so a newer
    * command can overtake it. The older one then skips that thermostat.
    */
-  readonly #newestEcoCommand = new Map<string, { readonly ecoOn: boolean, readonly request: number }>()
+  readonly #newestEcoCommand = new Map<string, EcoCommand>()
   /** Number of the last HomeKit request that changed something, see {@link currentRequest}. */
   #requestNumber = 0
   #isRequestOpen = false
@@ -1044,13 +1054,15 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
    * HomeKit presentation without guessing at HVAC writes. The accessory logs
    * the user-facing success / ignore line.
    *
+   * @param readState The state to change. Read again each time the write goes
+   *   out, see {@link NestTransport.updateThermostatSettings}.
    * @param request The HomeKit request the change came with, from
    *   {@link currentRequest}.
    * @returns The write that was sent, or `null` when control is off.
    */
   async applyThermostatWrite(
     deviceId: string,
-    state: ThermostatState,
+    readState: () => ThermostatState,
     patch: SetpointPatch,
     request: number,
   ): Promise<ThermostatSetpointWrite | null> {
@@ -1068,13 +1080,17 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
     // that asks for both, so Eco stays.
     const eco = this.#newestEcoCommand.get(deviceId)
     const isNewer = eco === undefined || request > eco.request
-    const isEcoActive = eco?.ecoOn ? isNewer : state.isEcoActive
+    const isEcoActive = eco?.ecoOn ? isNewer : eco?.isTaken === false || readState().isEcoActive
+    const command: EcoCommand = { ecoOn: false, request, isTaken: isEcoActive === false }
     if (isNewer) {
-      this.#newestEcoCommand.set(deviceId, { ecoOn: false, request })
+      this.#newestEcoCommand.set(deviceId, command)
     }
 
-    const write = buildThermostatSetpointWrite(toResourceId(deviceId), { ...state, isEcoActive }, patch)
-    await transport.updateThermostatSettings(write)
+    const write = await transport.updateThermostatSettings(
+      () => buildThermostatSetpointWrite(toResourceId(deviceId), { ...readState(), isEcoActive }, patch),
+      patch.mode === 'off',
+    )
+    command.isTaken = true
     return write
   }
 
@@ -1093,8 +1109,10 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
       throw new ConfigurationError('Nest transport is not running')
     }
 
-    this.#newestEcoCommand.set(deviceId, { ecoOn, request: this.currentRequest() })
+    const command: EcoCommand = { ecoOn, request: this.currentRequest(), isTaken: false }
+    this.#newestEcoCommand.set(deviceId, command)
     await transport.updateEcoMode(toResourceId(deviceId), ecoOn)
+    command.isTaken = true
     return true
   }
 
@@ -1139,7 +1157,7 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
     }
     const request = this.currentRequest()
     for (const deviceId of deviceIds) {
-      this.#newestEcoCommand.set(deviceId, { ecoOn, request })
+      this.#newestEcoCommand.set(deviceId, { ecoOn, request, isTaken: false })
     }
 
     // Bounded fan-out: these are unguarded writes to a private Nest gateway.
@@ -1148,10 +1166,12 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
       const batch = deviceIds.slice(index, index + ECO_WRITE_CONCURRENCY)
       results.push(...await Promise.allSettled(
         batch.map(async (deviceId) => {
-          if (this.#newestEcoCommand.get(deviceId)?.ecoOn !== ecoOn) {
+          const command = this.#newestEcoCommand.get(deviceId)
+          if (command?.ecoOn !== ecoOn) {
             throw new WriteReplacedError()
           }
           await transport.updateEcoMode(toResourceId(deviceId), ecoOn)
+          command.isTaken = true
         }),
       ))
     }

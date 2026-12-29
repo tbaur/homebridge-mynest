@@ -16,7 +16,9 @@
  *
  * This is kept per device. A reconnect can name part of the house and leave the
  * rest out, and the readings of a device that it did not name are still the
- * ones from before the outage.
+ * ones from before the outage. A thermostat counts as named only once its mode
+ * and setpoints are there. A temperature alone would pass the old mode off as
+ * current, and a change built on that could start a system that is off.
  *
  * An open stream that has gone dead is bounded elsewhere: `observe.ts` ends a
  * session that delivers nothing for its idle deadline.
@@ -24,13 +26,23 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ObserveFeedClock = void 0;
 const settings_1 = require("../settings");
+/** The trait that carries a thermostat's mode and setpoints. */
+const SETPOINT_TRAIT_KEY = 'target_temperature_settings';
 class ObserveFeedClock {
     /** Devices that the open session has named. */
     #named = new Set();
     /** For every other device, when the last session that named it ended. */
     #lostAt = new Map();
-    /** The open session sent data for this device. */
-    noteDeviceData(resourceId) {
+    /** Devices that have ever sent a mode and setpoints. */
+    #thermostats = new Set();
+    /** The open session sent this trait of a device. */
+    noteDeviceData(resourceId, traitKey) {
+        if (traitKey === SETPOINT_TRAIT_KEY) {
+            this.#thermostats.add(resourceId);
+        }
+        else if (this.#thermostats.has(resourceId)) {
+            return;
+        }
         this.#named.add(resourceId);
         this.#lostAt.delete(resourceId);
     }

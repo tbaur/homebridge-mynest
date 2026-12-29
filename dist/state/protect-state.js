@@ -57,13 +57,22 @@ function toAlarmLevel(status) {
     }
     return 'emergency';
 }
-/** Whether the Observe stream says the device is reachable. */
-function readOnline(state, resourceId) {
+/**
+ * Whether the Observe stream says the device is reachable.
+ *
+ * An outage of that feed makes "online" unknown, but "offline" stays. REST does
+ * not say that a Protect is offline, so its last clear would otherwise pass for
+ * a current one. Alarms are not affected, because they show either way.
+ */
+function readOnline(state, resourceId, isFeedCurrent) {
     const status = (0, traits_1.readEnum)(state.trait(resourceId, 'liveness'), 'status');
     if (status === undefined) {
         return undefined;
     }
-    return status === 'LIVENESS_DEVICE_STATUS_ONLINE';
+    if (status !== 'LIVENESS_DEVICE_STATUS_ONLINE') {
+        return false;
+    }
+    return isFeedCurrent?.observe === false ? undefined : true;
 }
 /**
  * Millivolts as reported by REST, converted to volts.
@@ -166,9 +175,7 @@ function readProtectState(options) {
         isAlarmFeedStale: isAlarmFeedStale || undefined,
         isBatteryLow: readBatteryLow(state, resourceId, topaz),
         batteryVolts: toVolts((0, traits_1.readNumber)(topaz, 'battery_level')),
-        // Observe only, so an outage of that feed leaves it unknown. The last word
-        // before the outage must not hide what REST still reports.
-        isOnline: isFeedCurrent?.observe === false ? undefined : readOnline(state, resourceId),
+        isOnline: readOnline(state, resourceId, isFeedCurrent),
         isLinePowered,
         ...resolveOccupancy({ topaz, isLinePowered, restAlarmFeedAvailable }),
         temperatureC,

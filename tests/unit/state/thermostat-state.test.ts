@@ -285,6 +285,27 @@ describe('readThermostatFromRest', () => {
     expect(state.mode).toBeUndefined()
   })
 
+  it.each([
+    ['heat', {}, undefined, [20, 26]],
+    ['cool', {}, undefined, [16, 20]],
+    ['range', {}, undefined, [16, 26]],
+    ['off', {}, undefined, [20, 26]],
+    ['off', {}, 'cool', [16, 20]],
+    ['off', {}, 'range', [16, 26]],
+    ['off', { can_heat: false, can_cool: true }, undefined, [16, 20]],
+  ] as const)('puts the setpoint of %s (%j, last mode %s) into the bound it runs on', (mode, equipment, last, bounds) => {
+    const state = readThermostatFromRest({
+      target_temperature_type: mode,
+      target_temperature: 20,
+      target_temperature_low: 16,
+      target_temperature_high: 26,
+      ...equipment,
+    }, undefined, last)
+
+    expect(state.targetTemperatureC).toBe(20)
+    expect([state.targetTemperatureLowC, state.targetTemperatureHighC]).toEqual(bounds)
+  })
+
   it('ignores a mode it does not recognise', () => {
     expect(readThermostatFromRest({ target_temperature_type: 'eco' }, undefined).mode)
       .toBeUndefined()

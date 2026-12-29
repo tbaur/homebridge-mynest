@@ -353,8 +353,8 @@ describe('ThermostatAccessory', () => {
     it('does not switch the heat on at a made-up temperature, and still sends Off', async () => {
       const { service, platform } = build({ currentTemperatureC: 19, canHeat: true })
       const spy = jest.spyOn(platform, 'applyThermostatWrite')
-        .mockImplementation((deviceId, state, patch) => Promise.resolve(
-          buildThermostatSetpointWrite(`DEVICE_${deviceId}`, state, patch),
+        .mockImplementation((deviceId, readState, patch) => Promise.resolve(
+          buildThermostatSetpointWrite(`DEVICE_${deviceId}`, readState(), patch),
         ))
       const mode = service.getCharacteristic(Characteristic.TargetHeatingCoolingState)
 
@@ -374,8 +374,8 @@ describe('ThermostatAccessory', () => {
       jest.useFakeTimers({ now: 0 })
       try {
         const { service, platform } = build({ currentTemperatureC: 19 })
-        jest.spyOn(platform, 'applyThermostatWrite').mockImplementation((deviceId, state, patch) => Promise.resolve(
-          buildThermostatSetpointWrite(`DEVICE_${deviceId}`, state, patch),
+        jest.spyOn(platform, 'applyThermostatWrite').mockImplementation((deviceId, readState, patch) => Promise.resolve(
+          buildThermostatSetpointWrite(`DEVICE_${deviceId}`, readState(), patch),
         ))
         const mode = service.getCharacteristic(Characteristic.TargetHeatingCoolingState)
         const pending = mode.handleSetRequest(Characteristic.TargetHeatingCoolingState.OFF)
@@ -695,8 +695,8 @@ describe('ThermostatAccessory', () => {
     jest.useFakeTimers({ now: 0 })
     try {
       const { service, platform, log, handler, device } = build({ ...heating, targetTemperatureLowC: 21 })
-      jest.spyOn(platform, 'applyThermostatWrite').mockImplementation((deviceId, state, patch) => Promise.resolve(
-        buildThermostatSetpointWrite(`DEVICE_${deviceId}`, state, patch),
+      jest.spyOn(platform, 'applyThermostatWrite').mockImplementation((deviceId, readState, patch) => Promise.resolve(
+        buildThermostatSetpointWrite(`DEVICE_${deviceId}`, readState(), patch),
       ))
       const pending = service.getCharacteristic(Characteristic.TargetTemperature).handleSetRequest(22)
       await jest.advanceTimersByTimeAsync(1)
@@ -789,8 +789,8 @@ describe('ThermostatAccessory', () => {
     it('clears Eco with a temperature change that follows at once', async () => {
       const { service, platform, on } = buildEco(false)
       const sent: ThermostatSetpointWrite[] = []
-      jest.spyOn(platform, 'applyThermostatWrite').mockImplementation((deviceId, current, patch) => {
-        const write = buildThermostatSetpointWrite(`DEVICE_${deviceId}`, current, patch)
+      jest.spyOn(platform, 'applyThermostatWrite').mockImplementation((deviceId, readState, patch) => {
+        const write = buildThermostatSetpointWrite(`DEVICE_${deviceId}`, readState(), patch)
         sent.push(write)
         return Promise.resolve(write)
       })
@@ -819,7 +819,7 @@ describe('ThermostatAccessory', () => {
 
     expect(spy).toHaveBeenCalledWith(
       'THERM01',
-      expect.objectContaining({ targetTemperatureC: 21 }),
+      expect.any(Function),
       { targetTemperatureC: 22.5 },
       expect.any(Number),
     )
@@ -887,8 +887,8 @@ describe('ThermostatAccessory', () => {
       const built = build(state)
       const sent: ThermostatSetpointWrite[] = []
       jest.spyOn(built.platform, 'applyThermostatWrite').mockImplementation(
-        (deviceId, current, patch) => {
-          const write = buildThermostatSetpointWrite(`DEVICE_${deviceId}`, current, patch)
+        (deviceId, readState, patch) => {
+          const write = buildThermostatSetpointWrite(`DEVICE_${deviceId}`, readState(), patch)
           sent.push(write)
           return Promise.resolve(write)
         },
@@ -1048,8 +1048,8 @@ describe('ThermostatAccessory', () => {
         const built = build(state)
         const writes: Array<{ write: ThermostatSetpointWrite, accept: () => void, fail: () => void }> = []
         jest.spyOn(built.platform, 'applyThermostatWrite').mockImplementation(
-          (deviceId, current, patch) => new Promise((resolve, reject) => {
-            const write = buildThermostatSetpointWrite(`DEVICE_${deviceId}`, current, patch)
+          (deviceId, readState, patch) => new Promise((resolve, reject) => {
+            const write = buildThermostatSetpointWrite(`DEVICE_${deviceId}`, readState(), patch)
             writes.push({ write, accept: () => resolve(write), fail: () => reject(new Error('replaced')) })
           }),
         )
@@ -1082,14 +1082,59 @@ describe('ThermostatAccessory', () => {
 
         await request('older', Characteristic.TargetTemperature, 23)
         await request('newer', Characteristic.TargetTemperature, 24)
-        expect(outcomes).toEqual({ older: -70402 })
+        expect(outcomes).toEqual({})
         writes[0]?.fail()
+        await nextTick()
+        expect(outcomes).toEqual({ older: -70402 })
         writes[1]?.accept()
         await nextTick()
 
         expect(outcomes).toEqual({ older: -70402, newer: 'done' })
         expect(service.getCharacteristic(Characteristic.TargetTemperature).value).toBe(24)
         expect(log.warns).toEqual([])
+      })
+
+      it('reports the older change as done when Nest took it before the newer one', async () => {
+        const { service, writes, outcomes, request } = buildHanging(heat)
+
+        await request('older', Characteristic.TargetTemperature, 23)
+        await request('newer', Characteristic.TargetTemperature, 24)
+        writes[0]?.accept()
+        await nextTick()
+        expect(outcomes).toEqual({ older: 'done' })
+        writes[1]?.accept()
+        await nextTick()
+
+        expect(outcomes).toEqual({ older: 'done', newer: 'done' })
+        expect(service.getCharacteristic(Characteristic.TargetTemperature).value).toBe(24)
+      })
+
+      it('answers each change once when three writes overlap and an Off ends the others', async () => {
+        const { writes, outcomes, request } = buildHanging(heat)
+
+        await request('older', Characteristic.TargetTemperature, 23)
+        await request('newer', Characteristic.TargetTemperature, 24)
+        await request('off', Characteristic.TargetHeatingCoolingState as never, Characteristic.TargetHeatingCoolingState.OFF)
+        writes[0]?.fail()
+        writes[1]?.fail()
+        await nextTick()
+        // The Off sends the newer temperature too, so that one is still open.
+        expect(outcomes).toEqual({ older: -70402 })
+        writes[2]?.accept()
+        await nextTick()
+
+        expect(writes[2]?.write).toMatchObject({ mode: 'off', targetTemperatureHeatC: 24 })
+        expect(outcomes).toEqual({ older: -70402, newer: 'done', off: 'done' })
+      })
+
+      it('does not bring back a mode that was switched off at the wall meanwhile', async () => {
+        const { writes, request, handler, device } = buildHanging(heat)
+
+        await request('older', Characteristic.TargetTemperature, 23)
+        handler.update({ ...device, state: { ...heat, mode: 'off' } })
+        await request('newer', Characteristic.TargetTemperature, 24)
+
+        expect(writes.at(-1)?.write).toMatchObject({ mode: 'off', targetTemperatureHeatC: 24 })
       })
 
       it('reports every change in the newer write as failed when that one fails', async () => {

@@ -244,7 +244,7 @@ function buildThermostat(context, comfortTemperatureC) {
     const fromObserve = observe.resource(resourceId)
         ? (0, thermostat_state_1.readThermostatFromObserve)(observe, resourceId, { comfortTemperatureC })
         : undefined;
-    const fromRest = (0, thermostat_state_1.readThermostatFromRest)(buckets.shared?.[deviceId], buckets.device?.[deviceId]);
+    const fromRest = (0, thermostat_state_1.readThermostatFromRest)(buckets.shared?.[deviceId], buckets.device?.[deviceId], fromObserve?.lastHvacMode);
     // Whole, not field by field: an old mode beside a current setpoint would be a
     // state the thermostat was never in.
     const isRestPreferred = !isFeedCurrent.observe && isFeedCurrent.rest

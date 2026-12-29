@@ -351,6 +351,7 @@ function buildThermostat(
   const fromRest = readThermostatFromRest(
     buckets.shared?.[deviceId] as SharedBucket | undefined,
     buckets.device?.[deviceId] as DeviceBucket | undefined,
+    fromObserve?.lastHvacMode,
   )
 
   // Whole, not field by field: an old mode beside a current setpoint would be a

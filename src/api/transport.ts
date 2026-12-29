@@ -34,6 +34,7 @@ import {
   SESSION_REJECT_GRACE_MS,
   SESSION_RENEWAL_RETRY_MS,
   STATUS_HEARTBEAT_MS,
+  WRITE_HEAD_START_MS,
   type NestEndpoints,
 } from '../settings'
 import {
@@ -205,6 +206,26 @@ interface ActiveWrite {
   /** What it sets, as setting → value. */
   readonly sets: ReadonlyMap<string, string>
   readonly replaced: AbortController
+  /** Resolves once it is over, whichever way it ended. */
+  readonly done: Promise<void>
+}
+
+/** The part of a setting's name that marks a mode and its setpoints. */
+const SETPOINT_SETTING = '/setpoint'
+
+/** Whether two writes set the same thing to different values. */
+function isContradicted(older: ActiveWrite, sets: ReadonlyMap<string, string>): boolean {
+  return [...sets].some(([setting, value]) => older.sets.has(setting) && older.sets.get(setting) !== value)
+}
+
+/**
+ * Whether a newer write can take an older one's place.
+ *
+ * An Eco change cannot take the place of a mode or setpoint, even when that
+ * write also sets Eco. Ending it would lose an "off".
+ */
+function isReplaceable(older: ActiveWrite, sets: ReadonlyMap<string, string>): boolean {
+  return [...older.sets.keys()].every((setting) => !setting.endsWith(SETPOINT_SETTING) || sets.has(setting))
 }
 
 /** Owns the Nest session and both read loops. */
@@ -511,20 +532,34 @@ export class NestTransport {
    * Nest's own web app uses. Callers should already have gated on
    * `allowThermostatControl`.
    *
+   * @param build Makes the write from what Nest reports now. Called again each
+   *   time it goes out, because a write can wait, or be retried half a minute
+   *   later, and someone can switch the thermostat off in between.
+   * @param isUrgent Send it now, and end an older write that contradicts it. For
+   *   an "off".
+   * @returns The write that Nest accepted.
    * @throws {WriteReplacedError} When a newer write for the same thermostat
    *   took this one's place.
    */
-  async updateThermostatSettings(write: ThermostatSetpointWrite): Promise<void> {
+  async updateThermostatSettings(
+    build: () => ThermostatSetpointWrite,
+    isUrgent: boolean,
+  ): Promise<ThermostatSetpointWrite> {
+    let write = build()
     const { resourceId, mode, targetTemperatureHeatC: heat, targetTemperatureCoolC: cool } = write
-    const sets = new Map([[`${resourceId}/setpoint`, `${mode} ${heat} ${cool}`]])
+    const sets = new Map([[`${resourceId}${SETPOINT_SETTING}`, `${mode} ${heat} ${cool}`]])
     if (write.clearEco) {
       sets.set(`${resourceId}/eco`, 'false')
     }
-    await this.#runNewestWrite(sets, (signal) => this.#postBatchUpdate(
-      encodeTargetTemperatureBatchUpdate(write),
+    await this.#runNewestWrite(sets, isUrgent, (signal) => this.#postBatchUpdate(
+      () => {
+        write = build()
+        return encodeTargetTemperatureBatchUpdate(write)
+      },
       'cannot write thermostat settings',
       signal,
     ))
+    return write
   }
 
   /**
@@ -535,53 +570,62 @@ export class NestTransport {
    */
   async updateEcoMode(resourceId: string, ecoOn: boolean): Promise<void> {
     const sets = new Map([[`${resourceId}/eco`, String(ecoOn)]])
-    await this.#runNewestWrite(sets, (signal) => this.#postBatchUpdate(
-      encodeEcoModeBatchUpdate(resourceId, ecoOn),
+    await this.#runNewestWrite(sets, false, (signal) => this.#postBatchUpdate(
+      () => encodeEcoModeBatchUpdate(resourceId, ecoOn),
       'cannot write thermostat Eco mode',
       signal,
     ))
   }
 
   /**
-   * Run a write, ending every older one that sets the same thing differently.
+   * Run a write after every older one that sets the same thing differently.
    *
-   * A write can wait seconds for its retry or half a minute for a hung request.
-   * Letting it finish after a newer one would undo what the user asked for last,
-   * and holding the newer one behind it would delay an "off". Writes that agree
-   * are left alone: a scene that turns Eco off and sets a temperature sends
-   * "Eco off" twice.
+   * An older write that finishes after a newer one would undo what the user
+   * asked for last. So it goes first, and one that takes too long is ended when
+   * the newer one can take its place. An urgent write ends it at once. Writes
+   * that agree are left alone: a scene that turns Eco off and sets a temperature
+   * sends "Eco off" twice.
    */
   async #runNewestWrite(
     sets: ReadonlyMap<string, string>,
-    write: (signal: AbortSignal) => Promise<void>,
+    isUrgent: boolean,
+    send: (signal: AbortSignal) => Promise<void>,
   ): Promise<void> {
-    for (const older of this.#activeWrites) {
-      const isContradicted = [...sets].some(([setting, value]) => (
-        older.sets.has(setting) && older.sets.get(setting) !== value
-      ))
-      if (isContradicted) {
+    const contradicted = [...this.#activeWrites].filter((older) => isContradicted(older, sets))
+    const replaced = new AbortController()
+    const run = async (): Promise<void> => {
+      for (const older of contradicted) {
+        if (!isReplaceable(older, sets)) {
+          await older.done
+        } else if (!isUrgent) {
+          await Promise.race([older.done, sleep(WRITE_HEAD_START_MS, this.#abort.signal)])
+        }
         older.replaced.abort()
       }
+      replaced.signal.throwIfAborted()
+      await send(replaced.signal)
     }
 
-    const active: ActiveWrite = { sets, replaced: new AbortController() }
+    const result = run()
+    const active: ActiveWrite = { sets, replaced, done: result.catch(() => undefined) }
     this.#activeWrites.add(active)
     try {
-      await write(active.replaced.signal)
+      await result
     } catch (error) {
-      throw active.replaced.signal.aborted ? new WriteReplacedError() : error
+      throw replaced.signal.aborted ? new WriteReplacedError() : error
     } finally {
       this.#activeWrites.delete(active)
     }
   }
 
-  async #postBatchUpdate(body: Buffer, stoppedMessage: string, replaced: AbortSignal): Promise<void> {
+  /** @param encode Makes the body. Called for every attempt. */
+  async #postBatchUpdate(encode: () => Buffer, stoppedMessage: string, replaced: AbortSignal): Promise<void> {
     if (this.#isStopped) {
       throw new ConfigurationError(`Nest transport is stopped; ${stoppedMessage}`)
     }
 
-    // The loops renew the session ahead of time. A write does not wait for that
-    // while the current token still works, because it can be an "off".
+    // The loops renew the session ahead of time. A write does not start that
+    // while the current token still works.
     const session = this.#unexpiredSession() ?? await this.#ensureSession()
     const started = Date.now()
     const signal = AbortSignal.any([this.#abort.signal, replaced])
@@ -595,7 +639,7 @@ export class NestTransport {
         () => postBatchUpdateState({
           session,
           endpoints: this.#options.endpoints,
-          body,
+          body: encode(),
           signal,
           fetchImpl: this.#options.fetchImpl,
         }),
@@ -703,8 +747,10 @@ export class NestTransport {
    * up to `MAX_REQUEST_ATTEMPTS` retries behind it. A five-thermostat
    * global Eco press against a stale session was fifteen session opens.
    *
-   * Renewal starts well before the token expires. When it fails for a reason
-   * that can pass, the current session is used for as long as its token works.
+   * Renewal starts well before the token expires, and nobody waits for it while
+   * the current token works. A sign-in that hangs would otherwise hold up the
+   * long poll that carries alarms. A renewal that fails for a reason that can
+   * pass is tried again later. A refused one stops the plugin.
    */
   async #ensureSession(): Promise<NestSession> {
     if (this.#session && !this.#isSessionStale(this.#session)) {
@@ -730,7 +776,17 @@ export class NestTransport {
       }
     })()
 
-    return this.#sessionRefresh
+    const current = this.#unexpiredSession()
+    if (current === null) {
+      return this.#sessionRefresh
+    }
+    // Any other failure is reported by the caller that finds no session left.
+    this.#sessionRefresh.catch((error: unknown) => {
+      if (!this.#isStopped && isFatalTransportError(error)) {
+        this.#options.onFatal(error as Error)
+      }
+    })
+    return current
   }
 
   #unexpiredSession(): NestSession | null {
@@ -742,8 +798,8 @@ export class NestTransport {
    *
    * The margin is capped at half the token's lifetime, so a token issued with
    * less than the full margin left is still used before it is renewed. After a
-   * renewal has failed, the next one waits a little, so a failing sign-in does
-   * not hold up every REST cycle.
+   * renewal has failed, the next one waits a little, so a failing sign-in is not
+   * tried on every REST cycle.
    */
   #isSessionStale(session: NestSession): boolean {
     const margin = Math.min(SESSION_EXPIRY_MARGIN_MS, (session.expiresAt - session.openedAt) / 2)
@@ -1080,10 +1136,11 @@ export class NestTransport {
     if (deviceTraits.length > 0) {
       this.#decodedDeviceTraitsThisSession++
     }
-    const isDeviceBack = deviceTraits.some((trait) => !this.isObserveCurrent(trait.resourceId))
+    const lapsed = deviceTraits.filter((trait) => !this.isObserveCurrent(trait.resourceId))
     for (const trait of deviceTraits) {
-      this.#observeFeed.noteDeviceData(trait.resourceId)
+      this.#observeFeed.noteDeviceData(trait.resourceId, trait.key)
     }
+    const isDeviceBack = lapsed.some((trait) => this.isObserveCurrent(trait.resourceId))
 
     if (traits.length > 0) {
       this.#options.onTraits(traits)
