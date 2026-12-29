@@ -2,6 +2,31 @@
 
 All notable changes to this project are documented here. From the first release onward, [release-please](https://github.com/googleapis/release-please) owns this file — do not hand-edit version headings after `0.1.0` ships.
 
+## [3.0.5](https://github.com/tbaur/homebridge-mynest/compare/v3.0.4...v3.0.5) (2026-12-29)
+
+
+### Bug Fixes
+
+* do not show 20 degrees for a new thermostat before Nest reports one ([e78c97e](https://github.com/tbaur/homebridge-mynest/commit/e78c97efa68b7b40d92c317f2e4fddf4d8eb6637))
+* go back to what Nest reports when it never confirms a change ([e78c97e](https://github.com/tbaur/homebridge-mynest/commit/e78c97efa68b7b40d92c317f2e4fddf4d8eb6637))
+* keep a thermostat off when a retry follows an Off at the wall ([e78c97e](https://github.com/tbaur/homebridge-mynest/commit/e78c97efa68b7b40d92c317f2e4fddf4d8eb6637))
+* keep an Off that an older, slower request would undo ([e78c97e](https://github.com/tbaur/homebridge-mynest/commit/e78c97efa68b7b40d92c317f2e4fddf4d8eb6637))
+* keep devices that Nest reports late on a slow connection ([e78c97e](https://github.com/tbaur/homebridge-mynest/commit/e78c97efa68b7b40d92c317f2e4fddf4d8eb6637))
+* keep Protect alarms running while a Google sign-in cannot renew ([e78c97e](https://github.com/tbaur/homebridge-mynest/commit/e78c97efa68b7b40d92c317f2e4fddf4d8eb6637))
+* keep Protect temperature and occupancy sensors through startup ([e78c97e](https://github.com/tbaur/homebridge-mynest/commit/e78c97efa68b7b40d92c317f2e4fddf4d8eb6637))
+* keep the Eco switch and sensors when their setting is not valid ([e78c97e](https://github.com/tbaur/homebridge-mynest/commit/e78c97efa68b7b40d92c317f2e4fddf4d8eb6637))
+* keep the Nest account ID and device IDs out of error lines ([e78c97e](https://github.com/tbaur/homebridge-mynest/commit/e78c97efa68b7b40d92c317f2e4fddf4d8eb6637))
+* keep trying when Google or Nest refuses a sign-in for now ([e78c97e](https://github.com/tbaur/homebridge-mynest/commit/e78c97efa68b7b40d92c317f2e4fddf4d8eb6637))
+* leave out a battery level that Nest never reported ([e78c97e](https://github.com/tbaur/homebridge-mynest/commit/e78c97efa68b7b40d92c317f2e4fddf4d8eb6637))
+* refuse a temperature change while the thermostat's mode is unknown ([e78c97e](https://github.com/tbaur/homebridge-mynest/commit/e78c97efa68b7b40d92c317f2e4fddf4d8eb6637))
+* refuse changes made before Nest has reported a thermostat ([e78c97e](https://github.com/tbaur/homebridge-mynest/commit/e78c97efa68b7b40d92c317f2e4fddf4d8eb6637))
+* report a change as failed when thermostat control is off ([e78c97e](https://github.com/tbaur/homebridge-mynest/commit/e78c97efa68b7b40d92c317f2e4fddf4d8eb6637))
+* show No Response instead of old thermostat, Eco and sensor readings ([e78c97e](https://github.com/tbaur/homebridge-mynest/commit/e78c97efa68b7b40d92c317f2e4fddf4d8eb6637))
+* show No Response, not an old "clear", for smoke and CO ([#115](https://github.com/tbaur/homebridge-mynest/issues/115)) ([e78c97e](https://github.com/tbaur/homebridge-mynest/commit/e78c97efa68b7b40d92c317f2e4fddf4d8eb6637))
+* show the same temperature on both phones when two change it ([e78c97e](https://github.com/tbaur/homebridge-mynest/commit/e78c97efa68b7b40d92c317f2e4fddf4d8eb6637))
+* start with a warning when the diagnostics interval cannot be used ([e78c97e](https://github.com/tbaur/homebridge-mynest/commit/e78c97efa68b7b40d92c317f2e4fddf4d8eb6637))
+* switch Eco in every room before HomeKit gives up waiting ([e78c97e](https://github.com/tbaur/homebridge-mynest/commit/e78c97efa68b7b40d92c317f2e4fddf4d8eb6637))
+
 ## [3.0.4](https://github.com/tbaur/homebridge-mynest/compare/v3.0.3...v3.0.4) (2026-12-29)
 
 
