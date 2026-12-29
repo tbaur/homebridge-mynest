@@ -16,14 +16,15 @@
  *
  * An overtaken write gets no retry, but its request is left to finish. When Nest
  * takes it after a newer one, it has undone that one, and what Nest took since
- * then goes out once more.
+ * then goes out once more. A report can show that before the answer, or without
+ * one.
  *
  * A HomeKit request is done when Nest takes a write that carries it, also when
  * a newer mode or setpoint replaced its value on the way. A replaced Eco
  * position fails, because another switch or a temperature can have replaced it.
  */
 
-import { ConfigurationError, WriteReplacedError } from '../errors'
+import { ConfigurationError, NestError, WriteReplacedError } from '../errors'
 import { WRITE_HANG_MS } from '../settings'
 import { hasSetpoints, type ThermostatChange } from './thermostat-write'
 
@@ -63,6 +64,8 @@ export interface QueueHooks {
   readonly onAnswered: (change: ThermostatChange, result?: ThermostatChange | Error) => void
   /** The part of a change that may go out although nobody asks for it at that moment. */
   readonly readRepeatable: (change: ThermostatChange) => ThermostatChange
+  /** Whether Nest reports an overtaken change instead of what it took since. `undefined` when it no longer can. */
+  readonly hasUndone: (change: ThermostatChange, since: ThermostatChange) => boolean | undefined
 }
 
 /**
@@ -159,6 +162,14 @@ export class ThermostatQueue {
    *   and it is not an "off", because that one does not wait.
    */
   noteReport(judge: (change: ThermostatChange) => Error | boolean): void {
+    for (const write of this.#overtaken) {
+      const isUndone = this.#hooks.hasUndone(write.change, write.since ?? {})
+      if (isUndone !== false) {
+        // It lands only once, so an answer after this says nothing new.
+        this.#overtaken.delete(write)
+        this.#repeat = isUndone ? { ...this.#repeat, ...write.since } : this.#repeat
+      }
+    }
     for (const write of this.#current) {
       const verdict = judge(write.change)
       if (verdict === true) {
@@ -232,9 +243,12 @@ export class ThermostatQueue {
       this.#waiting = join(this.#readCarried(write), this.#waiting)
     } else if (isCurrent) {
       this.#answer(write, result)
-    } else if (this.#overtaken.delete(write) && !(result instanceof Error)) {
+    } else if (!(result instanceof Error) && this.#overtaken.delete(write)) {
       this.#repeat = write.since ? { ...this.#repeat, ...write.since } : this.#repeat
       this.#answer(write)
+    } else if (result instanceof NestError && result.httpStatus !== undefined) {
+      // Nest refused it. Without any answer, a report can still show that it landed.
+      this.#overtaken.delete(write)
     }
     this.#advance()
   }

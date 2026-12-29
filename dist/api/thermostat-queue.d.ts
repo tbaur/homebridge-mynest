@@ -16,7 +16,8 @@
  *
  * An overtaken write gets no retry, but its request is left to finish. When Nest
  * takes it after a newer one, it has undone that one, and what Nest took since
- * then goes out once more.
+ * then goes out once more. A report can show that before the answer, or without
+ * one.
  *
  * A HomeKit request is done when Nest takes a write that carries it, also when
  * a newer mode or setpoint replaced its value on the way. A replaced Eco
@@ -49,6 +50,8 @@ export interface QueueHooks {
     readonly onAnswered: (change: ThermostatChange, result?: ThermostatChange | Error) => void;
     /** The part of a change that may go out although nobody asks for it at that moment. */
     readonly readRepeatable: (change: ThermostatChange) => ThermostatChange;
+    /** Whether Nest reports an overtaken change instead of what it took since. `undefined` when it no longer can. */
+    readonly hasUndone: (change: ThermostatChange, since: ThermostatChange) => boolean | undefined;
 }
 /**
  * Lets only a few writes of a house-wide command out at the same time.

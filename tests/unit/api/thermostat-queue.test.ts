@@ -9,13 +9,16 @@
 
 import { ThermostatQueue, WritePace, type QueuedWrite } from '../../../src/api/thermostat-queue'
 import type { ThermostatChange } from '../../../src/api/thermostat-write'
+import { ApiResponseError, NetworkError } from '../../../src/errors'
 import { WRITE_HANG_MS } from '../../../src/settings'
 
 interface OpenWrite {
   readonly change: ThermostatChange
   readonly retries: AbortSignal
   readonly accept: () => void
+  /** Nest never answers. */
   readonly fail: () => void
+  readonly refuse: () => void
 }
 
 describe('ThermostatQueue', () => {
@@ -24,6 +27,7 @@ describe('ThermostatQueue', () => {
   let answered: Array<string | undefined>
   let queue: ThermostatQueue
   let readRepeatable: jest.Mock<ThermostatChange, [ThermostatChange]>
+  let hasUndone: jest.Mock<boolean | undefined, [ThermostatChange, ThermostatChange]>
 
   beforeEach(() => {
     jest.useFakeTimers({ now: 0 })
@@ -31,6 +35,7 @@ describe('ThermostatQueue', () => {
     outcomes = {}
     answered = []
     readRepeatable = jest.fn((change: ThermostatChange) => change)
+    hasUndone = jest.fn((_change: ThermostatChange, _since: ThermostatChange): boolean | undefined => false)
     queue = createQueue()
   })
 
@@ -42,10 +47,17 @@ describe('ThermostatQueue', () => {
   function createQueue(): ThermostatQueue {
     return new ThermostatQueue({
       send: (change, retries) => new Promise((resolve) => {
-        sent.push({ change, retries, accept: () => resolve(change), fail: () => resolve(new Error('Nest 503')) })
+        sent.push({
+          change,
+          retries,
+          accept: () => resolve(change),
+          fail: () => resolve(new NetworkError('connection lost')),
+          refuse: () => resolve(new ApiResponseError(503, 'Nest 503')),
+        })
       }),
       onAnswered: (_change, result) => { answered.push(result instanceof Error ? result.message : undefined) },
       readRepeatable,
+      hasUndone,
     })
   }
 
@@ -263,6 +275,46 @@ describe('ThermostatQueue', () => {
       expect(sent).toHaveLength(2)
     })
 
+    describe('and a report can show that the older one landed', () => {
+      const report = async (isUndone: boolean | undefined): Promise<void> => {
+        hasUndone.mockReturnValue(isUndone)
+        queue.noteReport(() => false)
+        await flush()
+      }
+
+      it.each([
+        ['is still to come', () => undefined],
+        ['got lost', () => sent[0]?.fail()],
+      ])('sends once more what Nest took since when the answer %s', async (_label, end) => {
+        await overtakeWithOff()
+        end()
+        await flush()
+        await report(true)
+        expect(hasUndone).toHaveBeenCalledWith(heat(22), OFF_22)
+        expect(changes().slice(2)).toEqual([OFF_22])
+
+        // Neither the answer nor another report says anything new.
+        sent[2]?.accept()
+        sent[0]?.accept()
+        await report(true)
+        expect(sent).toHaveLength(3)
+      })
+
+      it('asks nothing about one that Nest refused, or that can no longer land', async () => {
+        await overtakeWithOff()
+        sent[0]?.refuse()
+        await flush()
+        await report(true)
+        expect(hasUndone).not.toHaveBeenCalled()
+
+        queue.add(write('cool', { mode: 'cool' }))
+        queue.add(off('again'))
+        await report(undefined)
+        await report(true)
+        expect(hasUndone).toHaveBeenCalledTimes(1)
+      })
+    })
+
     it('includes what Nest took since, and waits for what is on its way', async () => {
       await overtakeWithOff()
       queue.add(eco('eco', true))
@@ -381,8 +433,8 @@ describe('ThermostatQueue', () => {
     sent[1]?.fail()
     await flush()
 
-    expect(outcomes).toEqual({ a: 'Nest 503', b: 'Nest 503' })
-    expect(answered).toEqual(['Nest 503'])
+    expect(outcomes).toEqual({ a: 'connection lost', b: 'connection lost' })
+    expect(answered).toEqual(['connection lost'])
     expect(sent).toHaveLength(2)
   })
 
@@ -416,7 +468,7 @@ describe('ThermostatQueue', () => {
       sent[3]?.accept()
       await flush()
 
-      expect(outcomes).toEqual({ 'room 0': 'Nest 503', 'room 1': 'done', 'room 2': 'done', 'room 3': 'done' })
+      expect(outcomes).toEqual({ 'room 0': 'connection lost', 'room 1': 'done', 'room 2': 'done', 'room 3': 'done' })
     })
 
     it('does not keep the others waiting for one that is busy', () => {

@@ -61,6 +61,7 @@ class ThermostatAccessory extends base_1.NestAccessory {
         send: (change, retries) => this.#send(change, retries),
         onAnswered: (change, result) => this.#noteAnswered(change, result),
         readRepeatable: (change) => this.#readRepeatable(change),
+        hasUndone: (change, since) => this.#hasUndone(change, since),
     });
     /** Every write that Nest can still report. */
     #recent = [];
@@ -298,7 +299,6 @@ class ThermostatAccessory extends base_1.NestAccessory {
     /** Make one request to Nest, for the setpoints or for Eco. */
     async #send(change, retries) {
         this.#forgetSettledWrites();
-        this.#recent = this.#recent.filter(({ atMs }) => Date.now() - atMs < settings_1.THERMOSTAT_WRITE_ECHO_MAX_MS);
         let sent = change;
         // Built again for every attempt, from what Nest reports by then. Someone can
         // have changed the rest at the wall.
@@ -335,14 +335,22 @@ class ThermostatAccessory extends base_1.NestAccessory {
      *   sent again. An "off" is never given up.
      */
     #judge(change) {
-        // Not when it was so before, or when another write of ours can explain it.
-        const isExplained = this.#recent.some((write) => ((0, thermostat_write_1.isChangeReported)(write.found, change) || (write.change !== change && (0, thermostat_write_1.isChangeReported)(write.sent, change))));
-        if (!isExplained && (0, thermostat_write_1.isChangeReported)(this.state, change)) {
+        if (this.#isProven(change)) {
             return true;
         }
         const isOverruled = change.mode !== undefined && change.mode !== 'off' && this.state.mode !== undefined
             && (0, thermostat_write_1.leaveOutForeign)(change, this.state, this.#recent).mode === undefined;
         return isOverruled && new Error('the mode was changed somewhere else meanwhile');
+    }
+    /** Whether Nest reports exactly what an overtaken write sent, instead of what it took since. */
+    #hasUndone(change, since) {
+        const sent = this.#recent.find((write) => write.change === change)?.sent;
+        return sent && !(0, thermostat_write_1.isChangeReported)(this.state, since)
+            && this.#isProven(change, (0, thermostat_write_1.hasSetpoints)(change) ? { ...sent, isEcoActive: change.isEcoActive } : change);
+    }
+    /** Whether only this write explains what Nest reports: it was not so before, and no other write of ours sent it. */
+    #isProven(change, values = change) {
+        return (0, thermostat_write_1.isChangeReported)(this.state, values) && !this.#recent.some((write) => ((0, thermostat_write_1.isChangeReported)(write.found, values) || (write.change !== change && (0, thermostat_write_1.isChangeReported)(write.sent, values))));
     }
     /**
      * What nobody else has changed since. It never switches on what Nest reports
@@ -433,6 +441,7 @@ class ThermostatAccessory extends base_1.NestAccessory {
     }
     #forgetSettledWrites() {
         const isExpired = (sentAtMs) => Date.now() - sentAtMs > settings_1.THERMOSTAT_WRITE_ECHO_MAX_MS;
+        this.#recent = this.#recent.filter(({ atMs }) => !isExpired(atMs));
         const sent = this.#unconfirmedChange;
         if (sent?.stale && (0, thermostat_write_1.hasOtherSetpoints)(this.state, sent.stale)) {
             this.#unconfirmedChange = { ...sent, stale: null };

@@ -635,6 +635,81 @@ describe('an outage, as HomeKit sees it', () => {
         expect(sent()).toEqual(['OFF 22', 'HEAT 22'])
       })
 
+      it('does not take a report of what was there before for the older one', async () => {
+        await request(target('THERM01'), 21)
+        await request(mode('THERM01'), OFF)
+        await acceptLast()
+        // Only the room got warmer. Nest has not reported the Off yet.
+        await deliver(thermostat('THERM01').flatMap((trait) => trait.key === 'backplate_temperature'
+          ? [{ ...trait, value: { temperature: { value: { value: 20 } } } }]
+          : []))
+        expect(sent()).toEqual(['HEAT 21', 'OFF 21'])
+
+        // It lands only now.
+        await accept(0)
+        expect(sent()).toEqual(['HEAT 21', 'OFF 21', 'OFF 21'])
+      })
+
+      describe('and the answer to the older one is missing', () => {
+        /** The Off has overtaken a temperature change, and Nest has taken and reported it. */
+        beforeEach(async () => {
+          await request(target('THERM01'), 23)
+          await request(mode('THERM01'), OFF)
+          await acceptLast()
+          await deliver(switchedOff('THERM01'))
+          expect(sent()).toEqual(['HEAT 23', 'OFF 23'])
+        })
+
+        it.each([
+          ['can still come', 0],
+          ['got lost', BATCH_UPDATE_TIMEOUT_MS],
+        ])('sends the Off once more when Nest reports the older one, whose answer %s', async (_label, waitMs) => {
+          await jest.advanceTimersByTimeAsync(waitMs)
+          await deliver(heatingTo('THERM01', 23))
+
+          expect(sent()).toEqual(['HEAT 23', 'OFF 23', 'OFF 23'])
+        })
+
+        it('keeps the heat on when somebody sets another temperature at the wall', async () => {
+          await deliver(heatingTo('THERM01', 25))
+          await jest.advanceTimersByTimeAsync(2 * BATCH_UPDATE_TIMEOUT_MS)
+
+          expect(sent()).toEqual(['HEAT 23', 'OFF 23'])
+        })
+
+        it('sends nothing more when the answer comes after the report', async () => {
+          await deliver(heatingTo('THERM01', 23))
+          await acceptLast()
+          await deliver(switchedOff('THERM01'))
+          await accept(0)
+
+          expect(sent()).toEqual(['HEAT 23', 'OFF 23', 'OFF 23'])
+        })
+
+        it('sends nothing more when somebody turns it on again after that', async () => {
+          await deliver(heatingTo('THERM01', 23))
+          await acceptLast()
+          await deliver(switchedOff('THERM01'))
+          await deliver(heatingTo('THERM01', 23))
+
+          expect(sent()).toEqual(['HEAT 23', 'OFF 23', 'OFF 23'])
+        })
+
+        it('sends nothing more when Nest refused the older one', async () => {
+          writes[0]?.refuse()
+          await deliver(heatingTo('THERM01', 23))
+
+          expect(sent()).toEqual(['HEAT 23', 'OFF 23'])
+        })
+
+        it('keeps the heat on that somebody turns on when the older one can no longer land', async () => {
+          await jest.advanceTimersByTimeAsync(THERMOSTAT_WRITE_ECHO_MAX_MS)
+          await deliver(heatingTo('THERM01', 23))
+
+          expect(sent()).toEqual(['HEAT 23', 'OFF 23'])
+        })
+      })
+
       it('answers each change as soon as Nest takes it', async () => {
         const change = await request(target('THERM01'), 23)
         const off = await request(mode('THERM01'), OFF)
@@ -649,7 +724,8 @@ describe('an outage, as HomeKit sees it', () => {
         await deliver(heatingTo('THERM01', 23).map((trait) => ({ ...trait, value: { ...trait.value, active: {} } })))
         expect(off.outcome).toBe('done')
 
-        await deliver(heatingTo('THERM01', 23))
+        // Somebody turns it on at the wall.
+        await deliver(heatingTo('THERM01', 25))
         await jest.advanceTimersByTimeAsync(2 * BATCH_UPDATE_TIMEOUT_MS)
         expect(sent()).toEqual(['HEAT 23', 'OFF 23'])
       })
