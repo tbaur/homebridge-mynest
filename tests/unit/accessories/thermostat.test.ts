@@ -9,7 +9,7 @@
 
 import type { Characteristic as HapCharacteristic, PlatformAccessory } from 'homebridge'
 import { ThermostatAccessory } from '../../../src/accessories/thermostat'
-import { buildThermostatSetpointWrite, type ThermostatSetpointWrite } from '../../../src/api/thermostat-write'
+import type { ThermostatSetpointWrite } from '../../../src/api/thermostat-write'
 import { THERMOSTAT_WRITE_ECHO_MAX_MS } from '../../../src/settings'
 import type { DeviceOfKind } from '../../../src/types/device'
 import type { ThermostatState } from '../../../src/types/device'
@@ -35,13 +35,21 @@ function captureWarnings(characteristic: HapCharacteristic, sink: string[]): voi
  * @param restoreCache Runs before the accessory is published, so a test can set
  *   up the Thermostat service the way Homebridge's cache hands one back after a
  *   restart — and watch what binding then does to it.
+ * @returns The accessory, and in `sent` every mode or setpoint write it made. Nest takes them all.
  */
 function build(
   state: ThermostatState,
   restoreCache?: (accessory: PlatformAccessory) => void,
   sources = { observe: true, rest: false },
+  config = { allowThermostatControl: true },
 ) {
-  const platform = createPlatformStub()
+  const platform = createPlatformStub(config)
+  const sent: ThermostatSetpointWrite[] = []
+  jest.mocked(platform.applyThermostatWrite).mockImplementation(async (makeWrite) => {
+    const write = makeWrite()
+    sent.push(write)
+    return write
+  })
   const accessory = createAccessory('Zone One Thermostat')
   const log = createRecordingLogger()
 
@@ -66,7 +74,7 @@ function build(
   const read = (type: typeof Characteristic.CurrentTemperature): unknown =>
     service.getCharacteristic(type as never).value
 
-  return { handler, accessory, service, platform, log, read, device }
+  return { handler, accessory, service, platform, log, read, device, sent }
 }
 
 const heating: ThermostatState = {
@@ -314,69 +322,53 @@ describe('ThermostatAccessory', () => {
       // Nest takes the mode and the setpoints in one write. A thermostat that
       // was switched off in the Nest app would be switched back on, and a
       // setpoint that was changed there would be changed back.
-      const { service, platform, log } = build(full)
-      const spy = jest.spyOn(platform, 'applyThermostatWrite').mockResolvedValue({
-        resourceId: 'DEVICE_THERM01',
-        mode: 'off',
-        targetTemperatureHeatC: 21,
-        targetTemperatureCoolC: 26,
-        standbyMode: 'heat',
-        clearEco: false,
-      })
+      const { service, platform, log, sent } = build(full)
       jest.mocked(platform.isFeedLive).mockReturnValue(false)
 
       await expect(service.getCharacteristic(Characteristic.TargetTemperature).handleSetRequest(24))
         .rejects.toBe(-70402)
       await expect(service.getCharacteristic(Characteristic.TargetHeatingCoolingState)
         .handleSetRequest(Characteristic.TargetHeatingCoolingState.HEAT)).rejects.toBe(-70402)
-      expect(spy).not.toHaveBeenCalled()
+      expect(sent).toEqual([])
       expect(log.warns.join('\n')).toMatch(/current mode is not known/)
       expect(log.warns.join('\n')).toMatch(/current setpoints are not known/)
 
       await service.getCharacteristic(Characteristic.TargetHeatingCoolingState)
         .handleSetRequest(Characteristic.TargetHeatingCoolingState.OFF)
-      expect(spy).toHaveBeenCalledWith('THERM01', expect.anything(), { mode: 'off' }, expect.any(Number))
+      expect(sent).toMatchObject([{ resourceId: 'DEVICE_THERM01', mode: 'off' }])
     })
   })
 
   it('does not switch the heat on for a temperature change before Nest reports the mode', async () => {
-    const { service, platform } = build({ currentTemperatureC: 19 })
-    const spy = jest.spyOn(platform, 'applyThermostatWrite').mockResolvedValue(null)
+    const { service, sent } = build({ currentTemperatureC: 19 })
 
     await expect(service.getCharacteristic(Characteristic.TargetTemperature).handleSetRequest(24))
       .rejects.toBe(-70402)
 
-    expect(spy).not.toHaveBeenCalled()
+    expect(sent).toEqual([])
   })
 
   describe('before Nest has sent the setpoints', () => {
     it('does not switch the heat on at a made-up temperature, and still sends Off', async () => {
-      const { service, platform } = build({ currentTemperatureC: 19, canHeat: true })
-      const spy = jest.spyOn(platform, 'applyThermostatWrite')
-        .mockImplementation((deviceId, readState, patch) => Promise.resolve(
-          buildThermostatSetpointWrite(`DEVICE_${deviceId}`, readState(), patch),
-        ))
+      const { service, sent } = build({ currentTemperatureC: 19, canHeat: true })
       const mode = service.getCharacteristic(Characteristic.TargetHeatingCoolingState)
 
       await expect(mode.handleSetRequest(Characteristic.TargetHeatingCoolingState.HEAT)).rejects.toBe(-70402)
-      expect(spy).not.toHaveBeenCalled()
+      expect(sent).toEqual([])
 
       await mode.handleSetRequest(Characteristic.TargetHeatingCoolingState.OFF)
-      expect(spy).toHaveBeenCalledTimes(1)
+      expect(sent).toHaveLength(1)
       // The numbers that went out with Off are not a reading, nor a base for Heat.
       await expect(service.getCharacteristic(Characteristic.TargetTemperature).handleGetRequest())
         .rejects.toBe(-70402)
       await expect(mode.handleSetRequest(Characteristic.TargetHeatingCoolingState.HEAT)).rejects.toBe(-70402)
-      expect(spy).toHaveBeenCalledTimes(1)
+      expect(sent).toHaveLength(1)
     })
 
     it('does not present a change as a reading once Nest failed to confirm it', async () => {
       jest.useFakeTimers({ now: 0 })
       try {
-        const { service, platform } = build({ currentTemperatureC: 19 })
-        jest.spyOn(platform, 'applyThermostatWrite').mockImplementation((deviceId, readState, patch) => Promise.resolve(
-          buildThermostatSetpointWrite(`DEVICE_${deviceId}`, readState(), patch),
-        ))
+        const { service } = build({ currentTemperatureC: 19 })
         const mode = service.getCharacteristic(Characteristic.TargetHeatingCoolingState)
         const pending = mode.handleSetRequest(Characteristic.TargetHeatingCoolingState.OFF)
         await jest.advanceTimersByTimeAsync(1)
@@ -694,10 +686,7 @@ describe('ThermostatAccessory', () => {
   it('does not wait for Nest to confirm an "Eco off" that was only a precaution', async () => {
     jest.useFakeTimers({ now: 0 })
     try {
-      const { service, platform, log, handler, device } = build({ ...heating, targetTemperatureLowC: 21 })
-      jest.spyOn(platform, 'applyThermostatWrite').mockImplementation((deviceId, readState, patch) => Promise.resolve(
-        buildThermostatSetpointWrite(`DEVICE_${deviceId}`, readState(), patch),
-      ))
+      const { service, log, handler, device } = build({ ...heating, targetTemperatureLowC: 21 })
       const pending = service.getCharacteristic(Characteristic.TargetTemperature).handleSetRequest(22)
       await jest.advanceTimersByTimeAsync(1)
       await pending
@@ -712,12 +701,11 @@ describe('ThermostatAccessory', () => {
 
   it('routes Eco switch writes through the platform', async () => {
     const { accessory, platform, log } = build(heating)
-    const spy = jest.spyOn(platform, 'applyEcoWrite').mockResolvedValue(true)
     const eco = accessory.getService(Service.Switch as never)!
 
     await eco.getCharacteristic(Characteristic.On).handleSetRequest(true)
 
-    expect(spy).toHaveBeenCalledWith('THERM01', true)
+    expect(platform.applyEcoWrite).toHaveBeenCalledWith('THERM01', true, expect.any(AbortSignal))
     expect(log.infos.join('\n')).toMatch(/Zone One Thermostat: Eco on/)
   })
 
@@ -737,8 +725,9 @@ describe('ThermostatAccessory', () => {
   it('refuses an Eco write when thermostat control is off, and keeps the old position', async () => {
     // Resolving makes HAP store the refused position and send it to every other
     // phone. -70412 is HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE.
-    const { accessory, platform, log } = build({ ...heating, isEcoActive: false })
-    jest.spyOn(platform, 'applyEcoWrite').mockResolvedValue(false)
+    const { accessory, platform, log } = build(
+      { ...heating, isEcoActive: false }, undefined, undefined, { allowThermostatControl: false },
+    )
     const eco = accessory.getService(Service.Switch as never)!.getCharacteristic(Characteristic.On)
     const shown: unknown[] = []
     eco.on('change', ({ newValue }) => shown.push(newValue))
@@ -748,13 +737,13 @@ describe('ThermostatAccessory', () => {
 
     expect(shown).not.toContain(true)
     expect(eco.value).toBe(false)
+    expect(platform.applyEcoWrite).not.toHaveBeenCalled()
     expect(log.warns.join('\n')).toMatch(/thermostat control is off/)
   })
 
   describe('an Eco change that Nest has not echoed yet', () => {
     function buildEco(isEcoActive: boolean) {
       const built = build({ ...heating, isEcoActive })
-      jest.spyOn(built.platform, 'applyEcoWrite').mockResolvedValue(true)
       const on = built.accessory.getService(Service.Switch as never)!.getCharacteristic(Characteristic.On)
       return { ...built, on }
     }
@@ -776,7 +765,9 @@ describe('ThermostatAccessory', () => {
       try {
         const { on, log } = buildEco(false)
 
-        await on.handleSetRequest(true)
+        const pressed = on.handleSetRequest(true)
+        await jest.advanceTimersByTimeAsync(1)
+        await pressed
         jest.advanceTimersByTime(THERMOSTAT_WRITE_ECHO_MAX_MS + 1)
 
         expect(on.value).toBe(false)
@@ -787,13 +778,7 @@ describe('ThermostatAccessory', () => {
     })
 
     it('clears Eco with a temperature change that follows at once', async () => {
-      const { service, platform, on } = buildEco(false)
-      const sent: ThermostatSetpointWrite[] = []
-      jest.spyOn(platform, 'applyThermostatWrite').mockImplementation((deviceId, readState, patch) => {
-        const write = buildThermostatSetpointWrite(`DEVICE_${deviceId}`, readState(), patch)
-        sent.push(write)
-        return Promise.resolve(write)
-      })
+      const { service, sent, on } = buildEco(false)
 
       await on.handleSetRequest(true)
       await service.getCharacteristic(Characteristic.TargetTemperature).handleSetRequest(24)
@@ -803,69 +788,21 @@ describe('ThermostatAccessory', () => {
     })
   })
 
-  it('routes target temperature writes through the platform', async () => {
-    const { service, platform, log } = build(heating)
-    const spy = jest.spyOn(platform, 'applyThermostatWrite').mockResolvedValue({
-      resourceId: 'DEVICE_THERM01',
-      mode: 'heat',
-      targetTemperatureHeatC: 22.5,
-      targetTemperatureCoolC: 26,
-      standbyMode: 'heat',
-      clearEco: false,
-    })
+  it('sends a target temperature, a mode and both range thresholds, one HomeKit request at a time', async () => {
+    const { service, sent, log } = build({ ...heating, canCool: true, targetTemperatureHighC: 26 })
+    const { TargetHeatingCoolingState } = Characteristic
 
-    await service.getCharacteristic(Characteristic.TargetTemperature)
-      .handleSetRequest(22.5)
-
-    expect(spy).toHaveBeenCalledWith(
-      'THERM01',
-      expect.any(Function),
-      { targetTemperatureC: 22.5 },
-      expect.any(Number),
-    )
+    await service.getCharacteristic(Characteristic.TargetTemperature).handleSetRequest(22.5)
+    expect(sent.at(-1)).toMatchObject({ resourceId: 'DEVICE_THERM01', mode: 'heat', targetTemperatureHeatC: 22.5, targetTemperatureCoolC: 26 })
     expect(log.infos.join('\n')).toMatch(/Zone One Thermostat: set Heat 22\.5°C/)
-  })
 
-  it('routes a HomeKit mode change through the platform', async () => {
-    const { service, platform } = build({ ...heating, canCool: true, targetTemperatureHighC: 26 })
-    const spy = jest.spyOn(platform, 'applyThermostatWrite').mockResolvedValue({
-      resourceId: 'DEVICE_THERM01',
-      mode: 'cool',
-      targetTemperatureHeatC: 21,
-      targetTemperatureCoolC: 26,
-      standbyMode: 'cool',
-      clearEco: false,
-    })
+    await service.getCharacteristic(TargetHeatingCoolingState).handleSetRequest(TargetHeatingCoolingState.AUTO)
+    expect(sent.at(-1)).toMatchObject({ mode: 'range', targetTemperatureHeatC: 22.5, targetTemperatureCoolC: 26 })
+    await service.getCharacteristic(Characteristic.HeatingThresholdTemperature).handleSetRequest(19)
+    await service.getCharacteristic(Characteristic.CoolingThresholdTemperature).handleSetRequest(25)
 
-    await service.getCharacteristic(Characteristic.TargetHeatingCoolingState)
-      .handleSetRequest(Characteristic.TargetHeatingCoolingState.COOL)
-
-    expect(spy).toHaveBeenCalledWith(
-      'THERM01',
-      expect.anything(),
-      { mode: 'cool' },
-      expect.any(Number),
-    )
-  })
-
-  it('routes both range threshold writes through the platform', async () => {
-    const { service, platform } = build({ ...heating, mode: 'range', canHeat: true, canCool: true })
-    const spy = jest.spyOn(platform, 'applyThermostatWrite').mockResolvedValue({
-      resourceId: 'DEVICE_THERM01',
-      mode: 'range',
-      targetTemperatureHeatC: 19,
-      targetTemperatureCoolC: 25,
-      standbyMode: 'range',
-      clearEco: false,
-    })
-
-    await service.getCharacteristic(Characteristic.HeatingThresholdTemperature)
-      .handleSetRequest(19)
-    expect(spy).toHaveBeenCalledWith('THERM01', expect.anything(), { targetTemperatureLowC: 19 }, expect.any(Number))
-
-    await service.getCharacteristic(Characteristic.CoolingThresholdTemperature)
-      .handleSetRequest(25)
-    expect(spy).toHaveBeenCalledWith('THERM01', expect.anything(), { targetTemperatureHighC: 25 }, expect.any(Number))
+    expect(sent).toHaveLength(4)
+    expect(sent.at(-1)).toMatchObject({ mode: 'range', targetTemperatureHeatC: 19, targetTemperatureCoolC: 25 })
   })
 
   describe('several HomeKit changes before Nest echoes', () => {
@@ -882,23 +819,9 @@ describe('ThermostatAccessory', () => {
       displayUnit: 'C',
     }
 
-    /** Let the platform build writes the way production does. */
-    function buildWriting(state: ThermostatState) {
-      const built = build(state)
-      const sent: ThermostatSetpointWrite[] = []
-      jest.spyOn(built.platform, 'applyThermostatWrite').mockImplementation(
-        (deviceId, readState, patch) => {
-          const write = buildThermostatSetpointWrite(`DEVICE_${deviceId}`, readState(), patch)
-          sent.push(write)
-          return Promise.resolve(write)
-        },
-      )
-      return { ...built, sent }
-    }
-
     it('sends a scene that sets mode and setpoint together as one write', async () => {
       // hap-nodejs starts every write in one request without awaiting the last.
-      const { service, sent } = buildWriting(offWithRange)
+      const { service, sent } = build(offWithRange)
 
       await Promise.all([
         service.getCharacteristic(Characteristic.TargetHeatingCoolingState)
@@ -910,7 +833,7 @@ describe('ThermostatAccessory', () => {
     })
 
     it('sends both range thresholds from one request as one write', async () => {
-      const { service, sent } = buildWriting({ ...offWithRange, mode: 'range', lastHvacMode: 'range' })
+      const { service, sent } = build({ ...offWithRange, mode: 'range', lastHvacMode: 'range' })
 
       await Promise.all([
         service.getCharacteristic(Characteristic.HeatingThresholdTemperature).handleSetRequest(21),
@@ -922,7 +845,7 @@ describe('ThermostatAccessory', () => {
     })
 
     it('builds a later change on an earlier one Nest has not echoed yet', async () => {
-      const { service, sent } = buildWriting(offWithRange)
+      const { service, sent } = build(offWithRange)
 
       await service.getCharacteristic(Characteristic.TargetHeatingCoolingState)
         .handleSetRequest(Characteristic.TargetHeatingCoolingState.HEAT)
@@ -933,7 +856,7 @@ describe('ThermostatAccessory', () => {
     })
 
     it('goes back to Nest state once Nest echoes the write', async () => {
-      const { service, sent, handler, device } = buildWriting(offWithRange)
+      const { service, sent, handler, device } = build(offWithRange)
 
       await service.getCharacteristic(Characteristic.TargetHeatingCoolingState)
         .handleSetRequest(Characteristic.TargetHeatingCoolingState.HEAT)
@@ -946,7 +869,7 @@ describe('ThermostatAccessory', () => {
     })
 
     it('holds a sent write over a Nest report that does not show it yet', async () => {
-      const { service, sent, handler, device } = buildWriting(offWithRange)
+      const { service, sent, handler, device } = build(offWithRange)
 
       await service.getCharacteristic(Characteristic.TargetHeatingCoolingState)
         .handleSetRequest(Characteristic.TargetHeatingCoolingState.HEAT)
@@ -958,7 +881,7 @@ describe('ThermostatAccessory', () => {
 
     it('keeps showing the latest write when Nest echoes an earlier one', async () => {
       const heating = { ...offWithRange, mode: 'heat' as const, targetTemperatureC: 22, targetTemperatureLowC: 22 }
-      const { service, handler, device } = buildWriting(heating)
+      const { service, handler, device } = build(heating)
       const target = service.getCharacteristic(Characteristic.TargetTemperature)
 
       await target.handleSetRequest(23)
@@ -974,7 +897,7 @@ describe('ThermostatAccessory', () => {
     it('stops holding a sent write that Nest never confirms', async () => {
       jest.useFakeTimers({ now: 0 })
       try {
-        const { service, sent, handler, device } = buildWriting(offWithRange)
+        const { service, sent, handler, device } = build(offWithRange)
         const pending = service.getCharacteristic(Characteristic.TargetHeatingCoolingState)
           .handleSetRequest(Characteristic.TargetHeatingCoolingState.HEAT)
         await jest.runOnlyPendingTimersAsync()
@@ -997,7 +920,7 @@ describe('ThermostatAccessory', () => {
       // that follow this tile keep the setpoint Nest never applied.
       jest.useFakeTimers({ now: 0 })
       try {
-        const { service, log } = buildWriting({ ...offWithRange, mode: 'heat' })
+        const { service, log } = build({ ...offWithRange, mode: 'heat' })
         const target = service.getCharacteristic(Characteristic.TargetTemperature)
         const pending = target.handleSetRequest(22)
         await jest.advanceTimersByTimeAsync(1)
@@ -1016,7 +939,7 @@ describe('ThermostatAccessory', () => {
     it('says nothing when Nest echoed the write, or once the accessory is released', async () => {
       jest.useFakeTimers({ now: 0 })
       try {
-        const { service, handler, device, log } = buildWriting({ ...offWithRange, mode: 'heat' })
+        const { service, handler, device, log } = build({ ...offWithRange, mode: 'heat' })
         const target = service.getCharacteristic(Characteristic.TargetTemperature)
         const first = target.handleSetRequest(22)
         await jest.advanceTimersByTimeAsync(1)
@@ -1047,12 +970,10 @@ describe('ThermostatAccessory', () => {
       function buildHanging(state: ThermostatState) {
         const built = build(state)
         const writes: Array<{ write: ThermostatSetpointWrite, accept: () => void, fail: () => void }> = []
-        jest.spyOn(built.platform, 'applyThermostatWrite').mockImplementation(
-          (deviceId, readState, patch) => new Promise((resolve, reject) => {
-            const write = buildThermostatSetpointWrite(`DEVICE_${deviceId}`, readState(), patch)
-            writes.push({ write, accept: () => resolve(write), fail: () => reject(new Error('replaced')) })
-          }),
-        )
+        jest.mocked(built.platform.applyThermostatWrite).mockImplementation((makeWrite) => new Promise((resolve, reject) => {
+          const write = makeWrite()
+          writes.push({ write, accept: () => resolve(write), fail: () => reject(new Error('Nest 503')) })
+        }))
         const outcomes: Record<string, unknown> = {}
         const request = async (label: string, type: typeof Characteristic.TargetTemperature, value: number) => {
           void built.service.getCharacteristic(type as never).handleSetRequest(value)
@@ -1077,64 +998,52 @@ describe('ThermostatAccessory', () => {
         expect(outcomes).toEqual({ target: 'done', off: 'done' })
       })
 
-      it('reports the older change as failed when the newer one replaces its value', async () => {
+      it('answers a value that a newer one replaced together with the newer one', async () => {
         const { service, writes, outcomes, request, log } = buildHanging(heat)
 
         await request('older', Characteristic.TargetTemperature, 23)
         await request('newer', Characteristic.TargetTemperature, 24)
-        expect(outcomes).toEqual({})
+        await request('newest', Characteristic.TargetTemperature, 25)
         writes[0]?.fail()
         await nextTick()
-        expect(outcomes).toEqual({ older: -70402 })
+        expect(outcomes).toEqual({})
         writes[1]?.accept()
         await nextTick()
 
-        expect(outcomes).toEqual({ older: -70402, newer: 'done' })
-        expect(service.getCharacteristic(Characteristic.TargetTemperature).value).toBe(24)
+        expect(writes.map(({ write }) => write.targetTemperatureHeatC)).toEqual([23, 25])
+        expect(outcomes).toEqual({ older: 'done', newer: 'done', newest: 'done' })
+        expect(service.getCharacteristic(Characteristic.TargetTemperature).value).toBe(25)
         expect(log.warns).toEqual([])
       })
 
-      it('reports the older change as done when Nest took it before the newer one', async () => {
+      it('shows the setpoint of a new mode, not the temperature that was asked for in the old one', async () => {
         const { service, writes, outcomes, request } = buildHanging(heat)
+        const { COOL } = Characteristic.TargetHeatingCoolingState
 
-        await request('older', Characteristic.TargetTemperature, 23)
-        await request('newer', Characteristic.TargetTemperature, 24)
+        await request('first', Characteristic.TargetTemperature, 22)
+        await request('target', Characteristic.TargetTemperature, 23)
+        await request('mode', Characteristic.TargetHeatingCoolingState as never, COOL)
         writes[0]?.accept()
         await nextTick()
-        expect(outcomes).toEqual({ older: 'done' })
         writes[1]?.accept()
         await nextTick()
-
-        expect(outcomes).toEqual({ older: 'done', newer: 'done' })
-        expect(service.getCharacteristic(Characteristic.TargetTemperature).value).toBe(24)
-      })
-
-      it('answers each change once when three writes overlap and an Off ends the others', async () => {
-        const { writes, outcomes, request } = buildHanging(heat)
-
-        await request('older', Characteristic.TargetTemperature, 23)
-        await request('newer', Characteristic.TargetTemperature, 24)
-        await request('off', Characteristic.TargetHeatingCoolingState as never, Characteristic.TargetHeatingCoolingState.OFF)
-        writes[0]?.fail()
-        writes[1]?.fail()
-        await nextTick()
-        // The Off sends the newer temperature too, so that one is still open.
-        expect(outcomes).toEqual({ older: -70402 })
-        writes[2]?.accept()
         await nextTick()
 
-        expect(writes[2]?.write).toMatchObject({ mode: 'off', targetTemperatureHeatC: 24 })
-        expect(outcomes).toEqual({ older: -70402, newer: 'done', off: 'done' })
+        expect(writes[1]?.write).toMatchObject({ mode: 'cool', targetTemperatureHeatC: 23, targetTemperatureCoolC: 26 })
+        expect(outcomes).toEqual({ first: 'done', target: 'done', mode: 'done' })
+        expect(service.getCharacteristic(Characteristic.TargetTemperature).value).toBe(26)
       })
 
       it('does not bring back a mode that was switched off at the wall meanwhile', async () => {
         const { writes, request, handler, device } = buildHanging(heat)
 
         await request('older', Characteristic.TargetTemperature, 23)
-        handler.update({ ...device, state: { ...heat, mode: 'off' } })
         await request('newer', Characteristic.TargetTemperature, 24)
+        handler.update({ ...device, state: { ...heat, mode: 'off' } })
+        writes[0]?.fail()
+        await nextTick()
 
-        expect(writes.at(-1)?.write).toMatchObject({ mode: 'off', targetTemperatureHeatC: 24 })
+        expect(writes[1]?.write).toMatchObject({ mode: 'off', targetTemperatureHeatC: 24 })
       })
 
       it('reports every change in the newer write as failed when that one fails', async () => {
@@ -1218,8 +1127,7 @@ describe('ThermostatAccessory', () => {
     // lost write reports, and the refresh a tick later clears it. It still has
     // to be an error: HAP stores the value of a write that resolves and sends
     // it to every other phone, and a scene counts it as done.
-    const { service, platform, read, log } = build(heating)
-    jest.spyOn(platform, 'applyThermostatWrite').mockResolvedValue(null)
+    const { service, sent, read, log } = build(heating, undefined, undefined, { allowThermostatControl: false })
     const target = service.getCharacteristic(Characteristic.TargetTemperature)
     const shown: unknown[] = []
     target.on('change', ({ newValue }) => shown.push(newValue))
@@ -1227,6 +1135,7 @@ describe('ThermostatAccessory', () => {
     await expect(target.handleSetRequest(24)).rejects.toBe(-70412)
     await new Promise<void>((resolve) => setImmediate(resolve))
 
+    expect(sent).toEqual([])
     expect(shown).not.toContain(24)
     expect(read(Characteristic.TargetTemperature)).toBe(21)
     expect(target.statusCode).toBe(0)

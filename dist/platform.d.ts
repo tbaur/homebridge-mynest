@@ -13,8 +13,8 @@
  */
 import type { API, Characteristic, DynamicPlatformPlugin, Logging, PlatformAccessory, PlatformConfig, Service } from 'homebridge';
 import type { ResolvedConfig } from './types/config';
-import { type ReadingSource, type ThermostatState } from './types/device';
-import { type SetpointPatch, type ThermostatSetpointWrite } from './api/thermostat-write';
+import { type ReadingSource } from './types/device';
+import type { ThermostatSetpointWrite } from './api/thermostat-write';
 export declare class MyNestPlatform implements DynamicPlatformPlugin {
     #private;
     readonly Service: typeof Service;
@@ -29,32 +29,15 @@ export declare class MyNestPlatform implements DynamicPlatformPlugin {
     /** Whether Nest vouches for every thermostat that the house Eco switch sums up. */
     isHouseEcoLive(): boolean;
     /**
-     * Number of the HomeKit request that is being handled.
+     * Send a mode or setpoint write. The caller has checked that control is on.
      *
-     * HAP starts every change of one request in the same tick, so the changes of
-     * a scene share a number and none of them is newer than the others.
+     * @param build Makes the write, see {@link NestTransport.updateThermostatSettings}.
+     * @param signal Ends it, when a newer write takes its place.
+     * @returns The write that Nest accepted.
      */
-    currentRequest(): number;
-    /**
-     * Apply a HomeKit-originated thermostat change via Nest BatchUpdateState.
-     *
-     * No-ops when control is disabled so characteristics can stay writable for
-     * HomeKit presentation without guessing at HVAC writes. The accessory logs
-     * the user-facing success / ignore line.
-     *
-     * @param readState The state to change. Read again each time the write goes
-     *   out, see {@link NestTransport.updateThermostatSettings}.
-     * @param request The HomeKit request the change came with, from
-     *   {@link currentRequest}.
-     * @returns The write that was sent, or `null` when control is off.
-     */
-    applyThermostatWrite(deviceId: string, readState: () => ThermostatState, patch: SetpointPatch, request: number): Promise<ThermostatSetpointWrite | null>;
-    /**
-     * Set Eco on one thermostat via Nest BatchUpdateState.
-     *
-     * @returns `true` when a Nest write was sent; `false` when control is off.
-     */
-    applyEcoWrite(deviceId: string, ecoOn: boolean): Promise<boolean>;
+    applyThermostatWrite(build: () => ThermostatSetpointWrite, signal: AbortSignal): Promise<ThermostatSetpointWrite>;
+    /** Set Eco on one thermostat. The same terms as {@link applyThermostatWrite}. */
+    applyEcoWrite(deviceId: string, ecoOn: boolean, signal: AbortSignal): Promise<void>;
     /**
      * Set Eco on every published Nest thermostat.
      *

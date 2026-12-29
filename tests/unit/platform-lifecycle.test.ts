@@ -319,6 +319,16 @@ describe('MyNestPlatform lifecycle', () => {
 
   const readOn = (accessory: PlatformAccessory): Promise<unknown> => on(accessory).handleGetRequest()
 
+  /** Turn a switch on or off in a HomeKit request of its own. */
+  async function turn(accessory: PlatformAccessory, isOn: boolean): Promise<void> {
+    const outcome = on(accessory).handleSetRequest(isOn).then(() => undefined, (error: unknown) => ({ error }))
+    await jest.advanceTimersByTimeAsync(1)
+    const failure = await outcome
+    if (failure) {
+      throw failure.error
+    }
+  }
+
   /** A thermostat as Homebridge hands it back after a restart. */
   function cachedThermostat(id: string): PlatformAccessory {
     const accessory = cachedAccessory(id, 'thermostat')
@@ -349,7 +359,7 @@ describe('MyNestPlatform lifecycle', () => {
     const mode = service.getCharacteristic(Characteristic.TargetHeatingCoolingState)
     const before = mode.value
     await expect(mode.handleSetRequest(Characteristic.TargetHeatingCoolingState.OFF)).rejects.toBe(NO_RESPONSE)
-    await expect(on(accessory).handleSetRequest(false)).rejects.toBe(NO_RESPONSE)
+    await expect(turn(accessory, false)).rejects.toBe(NO_RESPONSE)
     expect(mode.value).toBe(before)
     expect(on(accessory).value).toBe(true)
   }
@@ -365,7 +375,7 @@ describe('MyNestPlatform lifecycle', () => {
       platform.configureAccessory(ecoSwitch)
       await expectNoResponse(cached)
       await expect(readOn(ecoSwitch)).rejects.toBe(NO_RESPONSE)
-      await expect(on(ecoSwitch).handleSetRequest(false)).rejects.toBe(NO_RESPONSE)
+      await expect(turn(ecoSwitch, false)).rejects.toBe(NO_RESPONSE)
       expect(on(ecoSwitch).value).toBe(true)
 
       api.emit('didFinishLaunching')
@@ -378,7 +388,7 @@ describe('MyNestPlatform lifecycle', () => {
       const thermostatService = cached.getService(api.hap.Service.Thermostat)!
       await expect(thermostatService.getCharacteristic(api.hap.Characteristic.CurrentTemperature).handleGetRequest())
         .resolves.toBe(19.5)
-      await expect(on(cached).handleSetRequest(false)).resolves.toBeUndefined()
+      await expect(turn(cached, false)).resolves.toBeUndefined()
       await expect(readOn(ecoSwitch)).resolves.toBe(true)
     })
 
@@ -432,7 +442,7 @@ describe('MyNestPlatform lifecycle', () => {
     const cached = cachedThermostat('THERM01')
     await launch([cached], { allowThermostatControl: true })
     observeBurst(ecoTraits('THERM01', 'ON'), 1)
-    await on(cached).handleSetRequest(false)
+    await turn(cached, false)
 
     api.emit('shutdown')
     jest.advanceTimersByTime(THERMOSTAT_WRITE_ECHO_MAX_MS + 1)
@@ -446,7 +456,7 @@ describe('MyNestPlatform lifecycle', () => {
     observeBurst([...ecoTraits('THERM01', 'ON'), ...ecoTraits('THERM02', 'ON')], 1)
 
     observeBurst(ecoTraits('THERM02', 'ON'), 2)
-    await on(cached).handleSetRequest(false)
+    await turn(cached, false)
     observeBurst(ecoTraits('THERM02', 'ON'), 3)
     expect(api.unregistered).toEqual([cached])
     log.warns.length = 0
@@ -504,7 +514,7 @@ describe('MyNestPlatform lifecycle', () => {
         .getCharacteristic(Characteristic.CurrentTemperature).handleGetRequest()).rejects.toBe(NO_RESPONSE)
       await expect(readOn(cached)).rejects.toBe(NO_RESPONSE)
       await expect(readOn(ecoSwitch)).rejects.toBe(NO_RESPONSE)
-      await expect(on(cached).handleSetRequest(false)).rejects.toBe(NO_RESPONSE)
+      await expect(turn(cached, false)).rejects.toBe(NO_RESPONSE)
       expect(api.unregistered).toEqual([])
     })
   })
@@ -584,7 +594,7 @@ describe('MyNestPlatform lifecycle', () => {
         const ecoSwitch = cachedEcoSwitch(false)
         await launch([ecoSwitch], CONTROL)
 
-        await expect(on(ecoSwitch).handleSetRequest(true)).rejects.toBe(NO_RESPONSE)
+        await expect(turn(ecoSwitch, true)).rejects.toBe(NO_RESPONSE)
         expect(on(ecoSwitch).value).toBe(false)
       })
 
@@ -595,11 +605,11 @@ describe('MyNestPlatform lifecycle', () => {
         options.onTraits(thermostat('THERM01'))
         jest.advanceTimersByTime(COALESCE_MS)
 
-        await expect(on(ecoSwitch).handleSetRequest(true)).rejects.toBe(NO_RESPONSE)
+        await expect(turn(ecoSwitch, true)).rejects.toBe(NO_RESPONSE)
 
         // Once the list has settled, a leftover from the cache does not block the house.
         jest.advanceTimersByTime(SETTLE_MS)
-        await expect(on(ecoSwitch).handleSetRequest(true)).resolves.toBeUndefined()
+        await expect(turn(ecoSwitch, true)).resolves.toBeUndefined()
       })
 
       it('sends nothing from an older command after a newer one', async () => {
@@ -619,12 +629,13 @@ describe('MyNestPlatform lifecycle', () => {
         const settleAll = async (): Promise<void> => {
           for (let round = 0; round < 20; round++) {
             waiting.splice(0).forEach((resolve) => resolve())
-            await Promise.resolve()
+            await jest.advanceTimersByTimeAsync(1)
           }
         }
         const house = on(ecoSwitch).handleSetRequest(true).catch((error: unknown) => error)
-        await Promise.resolve()
+        await jest.advanceTimersByTimeAsync(1)
         const one = on(single).handleSetRequest(false)
+        await jest.advanceTimersByTimeAsync(1)
         await settleAll()
 
         // The house command reaches THERM03 last, after the user set it Off.
@@ -633,8 +644,9 @@ describe('MyNestPlatform lifecycle', () => {
         expect(await house).toBe(NO_RESPONSE)
 
         const older = on(ecoSwitch).handleSetRequest(true).catch((error: unknown) => error)
-        await Promise.resolve()
+        await jest.advanceTimersByTimeAsync(1)
         const newer = on(ecoSwitch).handleSetRequest(false)
+        await jest.advanceTimersByTimeAsync(1)
         await settleAll()
 
         for (const id of ids) {

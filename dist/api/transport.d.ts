@@ -176,23 +176,18 @@ export declare class NestTransport {
      * Nest's own web app uses. Callers should already have gated on
      * `allowThermostatControl`.
      *
-     * @param build Makes the write from what Nest reports now. Called again each
-     *   time it goes out, because a write can wait, or be retried half a minute
-     *   later, and someone can switch the thermostat off in between.
-     * @param isUrgent Send it now, and end an older write that contradicts it. For
-     *   an "off".
-     * @returns The write that Nest accepted.
-     * @throws {WriteReplacedError} When a newer write for the same thermostat
-     *   took this one's place.
-     */
-    updateThermostatSettings(build: () => ThermostatSetpointWrite, isUrgent: boolean): Promise<ThermostatSetpointWrite>;
-    /**
-     * Push Eco on/off through BatchUpdateState for one thermostat.
+     * Writes to one thermostat have to come one at a time, see
+     * {@link ThermostatQueue}. Two that overlap can land in either order.
      *
-     * @throws {WriteReplacedError} When a newer write for the same thermostat
-     *   took this one's place.
+     * @param build Makes the write from what Nest reports now. Called for every
+     *   attempt, because one can come half a minute after the last, and someone can
+     *   switch the thermostat off in between.
+     * @param signal Ends the write.
+     * @returns The write that Nest accepted.
      */
-    updateEcoMode(resourceId: string, ecoOn: boolean): Promise<void>;
+    updateThermostatSettings(build: () => ThermostatSetpointWrite, signal: AbortSignal): Promise<ThermostatSetpointWrite>;
+    /** Push Eco on/off through BatchUpdateState for one thermostat. */
+    updateEcoMode(resourceId: string, ecoOn: boolean, signal: AbortSignal): Promise<void>;
     /** Stop both loops and release the session. */
     stop(): void;
 }

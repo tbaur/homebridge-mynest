@@ -17,13 +17,14 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ECO_MODE_STATE_TYPE_URL = exports.TARGET_TEMPERATURE_SETTINGS_TYPE_URL = void 0;
 exports.isSetpointReported = isSetpointReported;
+exports.readActiveMode = readActiveMode;
+exports.readChange = readChange;
+exports.hasSetpoints = hasSetpoints;
+exports.applyChange = applyChange;
 exports.buildThermostatSetpointWrite = buildThermostatSetpointWrite;
 exports.readOutstandingChange = readOutstandingChange;
 exports.hasOtherSetpoints = hasOtherSetpoints;
-exports.readSentChange = readSentChange;
-exports.applySentChange = applySentChange;
-exports.applyChange = applyChange;
-exports.isChangeIncluded = isChangeIncluded;
+exports.readSentSetpoints = readSentSetpoints;
 exports.isSentChangeConfirmed = isSentChangeConfirmed;
 exports.formatThermostatUpdateLog = formatThermostatUpdateLog;
 exports.encodeEcoModeBatchUpdate = encodeEcoModeBatchUpdate;
@@ -55,68 +56,100 @@ function isSetpointReported(state, mode) {
     const { heat, cool } = readReportedBounds(state);
     return (mode === 'cool' || heat !== undefined) && (mode === 'heat' || cool !== undefined);
 }
+/** The mode whose setpoints count. A thermostat that is off keeps those of the mode it goes back to. */
+function readActiveMode(state) {
+    if (state.mode && state.mode !== 'off') {
+        return state.mode;
+    }
+    // Nest's own record first, then the equipment. Never invent HEAT on a system
+    // that was cooling.
+    return state.lastHvacMode ?? (state.canCool && !state.canHeat ? 'cool' : 'heat');
+}
+/** Both bounds, made up where Nest has not reported one. */
+function readBounds(state) {
+    const { heat = settings_1.DEFAULT_SETPOINT_C, cool } = readReportedBounds(state);
+    return { heat, cool: cool ?? heat + settings_1.DEFAULT_SETPOINT_SPAN_C };
+}
 /**
- * Merge a HomeKit-driven patch onto the last Nest thermostat state.
+ * Read what a HomeKit request asks for.
+ *
+ * Only what the user changed. A write also carries the rest, but someone can
+ * change that at the wall before it goes out.
+ *
+ * @param shown The thermostat as the user sees it, with every earlier change.
+ */
+function readChange(shown, patch) {
+    const { ecoOn, ...setpoints } = patch;
+    if (Object.keys(setpoints).length === 0) {
+        return { isEcoActive: ecoOn };
+    }
+    const { mode, targetTemperatureC: target } = setpoints;
+    const active = readActiveMode(mode === undefined || mode === 'off' ? shown : { mode });
+    let { targetTemperatureLowC: low, targetTemperatureHighC: high } = setpoints;
+    if (target !== undefined && active === 'heat') {
+        low = target;
+    }
+    else if (target !== undefined && active === 'cool') {
+        high = target;
+    }
+    else if (target !== undefined && low === undefined && high === undefined) {
+        // One target in range mode moves both bounds. Explicit bounds say more.
+        const { heat, cool } = readBounds(shown);
+        const span = Math.max(cool - heat, settings_1.MIN_SETPOINT_SPAN_C);
+        low = target - span / 2;
+        high = target + span / 2;
+    }
+    // A manual change leaves Eco, like in the Nest app. In Eco, Nest ignores the
+    // setpoint, so Eco ends too when Nest has not said whether it is on.
+    const isEcoActive = ecoOn ?? (shown.isEcoActive === false ? undefined : false);
+    return {
+        ...(mode === undefined ? {} : { mode, lastHvacMode: active }),
+        ...(low === undefined ? {} : { targetTemperatureLowC: clampSetpoint(low) }),
+        ...(high === undefined ? {} : { targetTemperatureHighC: clampSetpoint(high) }),
+        ...(low === undefined && high === undefined ? {} : { yields: low === undefined ? 'low' : 'high' }),
+        ...(isEcoActive === undefined ? {} : { isEcoActive }),
+    };
+}
+/** Whether a change needs a setpoint write, and not only one of Eco. */
+function hasSetpoints(change) {
+    return change.mode !== undefined
+        || change.targetTemperatureLowC !== undefined
+        || change.targetTemperatureHighC !== undefined;
+}
+/** A state as it will be once a change lands. */
+function applyChange(state, change) {
+    const { yields: _yields, ...values } = change;
+    const { heat, cool } = readReportedBounds(state);
+    const next = { ...state, targetTemperatureLowC: heat, targetTemperatureHighC: cool, ...values };
+    const active = readActiveMode(next) === 'cool' ? next.targetTemperatureHighC : next.targetTemperatureLowC;
+    return { ...next, targetTemperatureC: active ?? state.targetTemperatureC };
+}
+/**
+ * Build the write that makes a change.
  *
  * Always produces both heat and cool floats: Nest's trait carries the pair
  * even on heat-only equipment, and omitting one can bounce the other bound.
  *
- * The bound the user actually moved is authoritative. When honouring it would
- * cross the other bound, the *untouched* one yields — sending a value the user
- * did not ask for is worse than moving a bound they were not looking at, and
- * the Home app shows their requested number either way.
+ * Nest wants a gap between the two. When it is too small, the bound that the
+ * mode runs on stays, because that is the one the user sees and feels. In range
+ * mode both count, and the one that the user moved last stays.
+ *
+ * @param state What the thermostat is set to now.
  */
-function buildThermostatSetpointWrite(resourceId, state, patch) {
-    const mode = patch.mode ?? state.mode ?? 'heat';
-    const standbyMode = resolveStandbyMode(state, patch.mode);
-    // Which bound a single-setpoint change lands on. When the unit is off, Nest
-    // keeps the real mode in `lastHvacMode`, so `off` must resolve through the
-    // standby mode or a cool-only thermostat's target would move its heat bound.
-    const effective = mode === 'off' ? standbyMode : mode;
-    const reported = readReportedBounds(state);
-    let heat = reported.heat ?? settings_1.DEFAULT_SETPOINT_C;
-    let cool = reported.cool ?? heat + settings_1.DEFAULT_SETPOINT_SPAN_C;
-    let didSetHeat = false;
-    let didSetCool = false;
-    if (patch.targetTemperatureLowC !== undefined) {
-        heat = patch.targetTemperatureLowC;
-        didSetHeat = true;
-    }
-    if (patch.targetTemperatureHighC !== undefined) {
-        cool = patch.targetTemperatureHighC;
-        didSetCool = true;
-    }
-    // A merged patch can carry the single target alongside explicit range
-    // bounds. The bounds are the more specific request, so re-centring on the
-    // single target would undo them.
-    const hasExplicitRange = effective === 'range' && (didSetHeat || didSetCool);
-    if (patch.targetTemperatureC !== undefined && !hasExplicitRange) {
-        if (effective === 'cool') {
-            cool = patch.targetTemperatureC;
-            didSetCool = true;
-        }
-        else if (effective === 'range') {
-            const span = Math.max(cool - heat, settings_1.MIN_SETPOINT_SPAN_C);
-            heat = patch.targetTemperatureC - span / 2;
-            cool = patch.targetTemperatureC + span / 2;
-            didSetHeat = true;
-            didSetCool = true;
-        }
-        else {
-            heat = patch.targetTemperatureC;
-            didSetHeat = true;
-        }
-    }
+function buildThermostatSetpointWrite(resourceId, state, change) {
+    const next = applyChange(state, change);
+    const active = readActiveMode(next);
+    const known = readBounds(state);
     // Clamp before enforcing the span, not after. Clamping last could undo the
     // repair: a heat bound at the ceiling pushed cool to ceiling + span, which
     // clamped straight back to the ceiling and produced a zero gap — exactly what
     // MIN_SETPOINT_SPAN_C exists to prevent.
-    heat = clampSetpoint(heat);
-    cool = clampSetpoint(cool);
+    let heat = clampSetpoint(change.targetTemperatureLowC ?? known.heat);
+    let cool = clampSetpoint(change.targetTemperatureHighC ?? known.cool);
     if (cool - heat < settings_1.MIN_SETPOINT_SPAN_C) {
-        if (didSetCool && !didSetHeat) {
+        if (active === 'cool' || (active === 'range' && change.yields === 'low')) {
             heat = clampSetpoint(cool - settings_1.MIN_SETPOINT_SPAN_C);
-            // The untouched bound hit a limit, so the touched one has to give.
+            // The bound that gives way hit a limit, so the other one has to.
             cool = clampSetpoint(Math.max(cool, heat + settings_1.MIN_SETPOINT_SPAN_C));
         }
         else {
@@ -126,34 +159,23 @@ function buildThermostatSetpointWrite(resourceId, state, patch) {
     }
     return {
         resourceId,
-        mode,
+        mode: next.mode ?? active,
         targetTemperatureHeatC: heat,
         targetTemperatureCoolC: cool,
-        standbyMode,
-        clearEco: state.isEcoActive !== false,
+        standbyMode: active,
+        clearEco: change.isEcoActive === false,
     };
 }
 /** Tolerance when comparing a Nest echo to the Celsius value that was sent. */
 const SETPOINT_ECHO_TOLERANCE_C = 0.05;
-/** Everything a write sets, whether or not it changes anything. */
-function readSentValues(write) {
-    return {
-        mode: write.mode,
-        lastHvacMode: write.standbyMode,
-        targetTemperatureLowC: write.targetTemperatureHeatC,
-        targetTemperatureHighC: write.targetTemperatureCoolC,
-        ...(write.clearEco ? { isEcoActive: false } : {}),
-    };
-}
-/** The parts of a change that a state does not have yet. */
+/** The parts of a change that a state does not have yet. Eco is confirmed on its own. */
 function readOutstandingChange(state, change) {
     const { heat, cool } = readReportedBounds(state);
-    const { mode, lastHvacMode, targetTemperatureLowC: low, targetTemperatureHighC: high, isEcoActive } = change;
+    const { mode, lastHvacMode, targetTemperatureLowC: low, targetTemperatureHighC: high } = change;
     return {
         ...(mode === undefined || mode === state.mode ? {} : { mode, lastHvacMode }),
         ...(low === undefined || isNear(heat, low) ? {} : { targetTemperatureLowC: low }),
         ...(high === undefined || isNear(cool, high) ? {} : { targetTemperatureHighC: high }),
-        ...(isEcoActive === undefined || isEcoActive === state.isEcoActive ? {} : { isEcoActive }),
     };
 }
 /** Whether Nest reports another mode or bound than it did. */
@@ -163,75 +185,42 @@ function hasOtherSetpoints(state, before) {
     return Object.keys(readOutstandingChange(state, change)).length > 0;
 }
 /**
- * What a write changes on the state that it was built from.
+ * The mode and bounds that a write changed.
  *
- * A write always carries the mode and both bounds. Only the ones that it
- * changes are the user's. The rest is what Nest had reported, and someone can
- * change that at the wall before Nest reports the write.
- */
-function readSentChange(state, write) {
-    return readOutstandingChange(state, readSentValues(write));
-}
-/**
- * Nest state as it will be once a sent change lands.
+ * What the change asked for, and a bound that had to give way for it. The rest
+ * of the write is what Nest had reported, and that can change at the wall
+ * before Nest reports the write.
  *
- * Nest echoes a write through Observe some time after BatchUpdateState
- * returns. A second HomeKit change in between must build on the first one,
- * or it re-sends the old mode or bound and undoes it.
+ * @param state The state that the write was built on.
  */
-function applySentChange(state, change) {
-    const next = { ...state, ...change };
-    const active = next.mode === 'off' ? resolveStandbyMode(next, undefined) : next.mode;
-    const { heat, cool } = readReportedBounds(next);
-    return { ...next, targetTemperatureC: (active === 'cool' ? cool : heat) ?? state.targetTemperatureC };
-}
-/**
- * State as it will be once a HomeKit change lands.
- *
- * Eco stays as it is, so that a write built on the result still clears it if
- * this change never reaches Nest.
- */
-function applyChange(state, patch) {
-    const write = buildThermostatSetpointWrite('', state, patch);
-    return { ...applySentChange(state, readSentValues(write)), isEcoActive: state.isEcoActive };
-}
-/** Whether a state still has what a change asked for, so that making it again alters nothing. */
-function isChangeIncluded(state, patch) {
-    const { mode, targetTemperatureHeatC, targetTemperatureCoolC } = buildThermostatSetpointWrite('', state, patch);
-    return mode === state.mode
-        && isNear(state.targetTemperatureLowC, targetTemperatureHeatC)
-        && isNear(state.targetTemperatureHighC, targetTemperatureCoolC);
+function readSentSetpoints(state, change, write) {
+    const { isEcoActive: _eco, ...setpoints } = change;
+    const asked = applyChange(state, setpoints);
+    return {
+        ...setpoints,
+        ...readOutstandingChange(asked, {
+            targetTemperatureLowC: asked.targetTemperatureLowC === undefined ? undefined : write.targetTemperatureHeatC,
+            targetTemperatureHighC: asked.targetTemperatureHighC === undefined ? undefined : write.targetTemperatureCoolC,
+        }),
+    };
 }
 function isNear(reported, sent) {
     return reported !== undefined && Math.abs(reported - sent) <= SETPOINT_ECHO_TOLERANCE_C;
 }
 /**
- * Whether Nest has reported everything of a change that its mode runs on.
+ * Whether Nest has reported everything of a change that a mode runs on.
  *
  * Nest does not have to report a bound that the mode does not use.
  *
  * @param outstanding The parts that Nest has not reported yet.
+ * @param active The mode whose setpoints count, see {@link readActiveMode}.
  */
-function isSentChangeConfirmed(outstanding, mode) {
-    if (outstanding.mode !== undefined) {
-        return false;
-    }
+function isSentChangeConfirmed(outstanding, active) {
     const isLowReported = outstanding.targetTemperatureLowC === undefined;
     const isHighReported = outstanding.targetTemperatureHighC === undefined;
-    switch (mode) {
-        case 'off':
-            return true;
-        case 'heat':
-            return isLowReported;
-        case 'cool':
-            return isHighReported;
-        case 'range':
-            return isLowReported && isHighReported;
-        default: {
-            const exhaustive = mode;
-            return exhaustive;
-        }
-    }
+    return outstanding.mode === undefined
+        && (active === 'cool' || isLowReported)
+        && (active === 'heat' || isHighReported);
 }
 /**
  * Homebridge info line for a successful HomeKit-driven Nest write.
@@ -330,24 +319,6 @@ function buildEcoModeSetEntry(resourceId, ecoOn) {
             value: ecoBytes,
         },
     };
-}
-/**
- * Mode Nest retains in `settings.hvacMode` while `active=0`.
- *
- * Prefer the mode we are leaving, then Nest's last reported hvacMode, then
- * equipment capability. Never invent HEAT on a cool-standby dual system.
- */
-function resolveStandbyMode(state, patchMode) {
-    if (patchMode === 'off' && state.mode && state.mode !== 'off') {
-        return state.mode;
-    }
-    if (state.lastHvacMode) {
-        return state.lastHvacMode;
-    }
-    if (state.mode && state.mode !== 'off') {
-        return state.mode;
-    }
-    return state.canCool && !state.canHeat ? 'cool' : 'heat';
 }
 /**
  * Confine a Celsius setpoint to the range Nest accepts.

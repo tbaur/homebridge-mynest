@@ -153,13 +153,13 @@ export const BATCH_UPDATE_TIMEOUT_MS = 30_000
 export const THERMOSTAT_WRITE_ECHO_MAX_MS = 60_000
 
 /**
- * How long a newer thermostat write waits for an older one to finish before it
- * takes its place.
+ * How long a thermostat write can be on its way before the next one stops
+ * waiting for it and takes its place. An "off" does not wait at all.
  *
- * Long enough for a normal answer, so quick changes all land, in order. An older
- * write that takes longer is likely to hang. An "off" does not wait at all.
+ * HomeKit gives up after nine seconds. Under half of that, a change that waited
+ * still has time for its own answer.
  */
-export const WRITE_HEAD_START_MS = 2_000
+export const WRITE_HANG_MS = 4_000
 
 /**
  * How long to hold a REST `subscribe` long-poll open before aborting it.

@@ -110,7 +110,7 @@ Every tile answers **No Response** when the plugin cannot vouch for the value, b
 
 It clears on its own when Nest reports again. Nest takes the mode and the setpoints together, so a change is also refused while the plugin does not know the rest: a temperature while the mode is not current, because an old mode could start a system that someone has switched off, and a mode while the setpoints are not current, because old ones would overwrite the real ones. Turning a thermostat Off is always sent.
 
-Quick changes reach Nest one after another. A newer change waits at most two seconds for an older one that hangs, and Off does not wait at all. The plugin then ends the older one and sends both together. If the newer change replaces the older value, HomeKit is told that the older one failed. Switching Eco on never cancels an Off that is still on its way.
+Changes to a thermostat reach Nest in the order in which they were made. Those that come while one is on its way go out together, so dragging a slider does not queue up every step. A change waits at most four seconds for an older one that hangs, and Off does not wait at all. The plugin then ends the older one and sends both together. Switching Eco on never cancels an Off that is still on its way. A temperature change or an Off that comes right after "Eco on" does replace it, and HomeKit is told that the Eco change failed.
 
 A mode, setpoint or Eco change that Nest accepts is shown at once. If Nest does not report it back within a minute, the plugin logs that and goes back to what Nest reports.
 

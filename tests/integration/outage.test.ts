@@ -60,7 +60,7 @@ const PROTECT = {
   value: { serial_number: 'PROTECT01', smoke_status: 1, co_status: 0, line_power_present: true },
 }
 
-/** What a BatchUpdateState body asks for, such as `eco OFF, HEAT 22`. */
+/** What a BatchUpdateState body asks for, such as `eco OFF, HEAT 22`. Off comes with the setpoint it keeps. */
 function describeWrite(body: unknown): string {
   const root = loadSchemas()
   const message = root.lookupType('nest.rpc.NestMessage').decode(body as Buffer) as unknown as {
@@ -74,9 +74,10 @@ function describeWrite(body: unknown): string {
     const type = root.lookupType('nest.trait.hvac.TargetTemperatureSettingsTrait')
     const { active, settings } = type.toObject(type.decode(property.value), { enums: String }) as {
       active?: { value?: number }
-      settings: { hvacMode: string, targetTemperatureHeat: { value: number } }
+      settings: { hvacMode: string, targetTemperatureHeat: { value: number }, targetTemperatureCool: { value: number } }
     }
-    return `${active?.value ? settings.hvacMode : 'OFF'} ${settings.targetTemperatureHeat.value}`
+    const setpoint = settings.hvacMode === 'COOL' ? settings.targetTemperatureCool : settings.targetTemperatureHeat
+    return `${active?.value ? settings.hvacMode : 'OFF'} ${setpoint.value}`
   }).join(', ')
 }
 
@@ -351,7 +352,7 @@ describe('an outage, as HomeKit sees it', () => {
     expect((await request(mode('THERM01'), OFF)).outcome).toBe('done')
     expect((await request(mode('THERM01'), HEAT)).outcome).toBe('done')
 
-    expect(writes.map((write) => write.sent)).toEqual(['eco OFF, OFF 20', 'HEAT 20'])
+    expect(writes.map((write) => write.sent)).toEqual(['eco OFF, OFF 20', 'eco OFF, HEAT 20'])
   })
 
   describe.each([
@@ -421,42 +422,180 @@ describe('an outage, as HomeKit sees it', () => {
 
     const sent = (): string[] => writes.map((write) => write.sent)
 
-    it('lets quick changes land one after another, without an error', async () => {
-      const results = [
-        await request(target('THERM01'), 21.5),
-        await request(target('THERM01'), 22),
-        await request(target('THERM01'), 22.5),
-      ]
+    it('sends a slider that is dragged quickly in two writes, without an error', async () => {
+      const results = []
+      for (const step of [21.5, 22, 22.5, 23]) {
+        results.push(await request(target('THERM01'), step))
+      }
       expect(sent()).toEqual(['HEAT 21.5'])
+      // Nest takes its time, but it answers.
+      await jest.advanceTimersByTimeAsync(3_000)
       await acceptLast()
-      await acceptLast()
+      await jest.advanceTimersByTimeAsync(3_000)
       await acceptLast()
 
-      expect(sent()).toEqual(['HEAT 21.5', 'HEAT 22', 'HEAT 22.5'])
-      expect(results.map((result) => result.outcome)).toEqual(['done', 'done', 'done'])
-      expect(target('THERM01').value).toBe(22.5)
+      expect(sent()).toEqual(['HEAT 21.5', 'HEAT 23'])
+      expect(results.map((result) => result.outcome)).toEqual(['done', 'done', 'done', 'done'])
+      expect(target('THERM01').value).toBe(23)
     })
 
-    it('replaces an older change that hangs, and says that it failed', async () => {
+    it('puts a newer change in the place of one that hangs, and answers both', async () => {
       const older = await request(target('THERM01'), 22)
       const newer = await request(target('THERM01'), 23)
       await jest.advanceTimersByTimeAsync(SETTLED_MS)
       expect(sent()).toEqual(['HEAT 22', 'HEAT 23'])
+      expect([older.outcome, newer.outcome]).toEqual(['waiting', 'waiting'])
       await acceptLast()
 
-      expect([older.outcome, newer.outcome]).toEqual([NO_RESPONSE, 'done'])
+      expect([older.outcome, newer.outcome]).toEqual(['done', 'done'])
+      expect(target('THERM01').value).toBe(23)
+    })
+
+    describe('on a system that heats and cools', () => {
+      const bounds = (deviceId: string): TraitFixture[] => thermostat(deviceId).map((trait) => {
+        if (trait.key === 'hvac_equipment_capabilities') {
+          return { ...trait, value: { canHeat: 1, canCool: 1 } }
+        }
+        return trait.key === 'target_temperature_settings'
+          ? { ...trait, value: { active: { value: 1 }, settings: { hvacMode: 'HEAT', targetTemperatureHeat: { value: 21 }, targetTemperatureCool: { value: 26 } } } }
+          : trait
+      })
+      beforeEach(() => deliver(bounds('THERM01')))
+
+      /** A scene that sets both in one HomeKit request, with the temperature first. */
+      async function scene(temperatureC: number, hvacMode: number) {
+        return Promise.all([request(target('THERM01'), temperatureC), request(mode('THERM01'), hvacMode)])
+      }
+
+      it.each([
+        ['Nest answers', true],
+        ['hangs', false],
+      ])('keeps the heating setpoint when a scene to cool, which %s, is taken back', async (_label, isAnswered) => {
+        const { COOL, HEAT } = api.hap.Characteristic.TargetHeatingCoolingState
+        await scene(25, COOL)
+        const back = await request(mode('THERM01'), HEAT)
+        if (isAnswered) {
+          await acceptLast()
+        }
+        await jest.advanceTimersByTimeAsync(SETTLED_MS)
+        await acceptLast()
+
+        expect(sent()).toEqual(['COOL 25', 'HEAT 21'])
+        expect(back.outcome).toBe('done')
+      })
+
+      it('keeps both setpoints when Off ends a scene that is on its way', async () => {
+        const { COOL, HEAT, OFF } = api.hap.Characteristic.TargetHeatingCoolingState
+        await scene(25, COOL)
+        await request(mode('THERM01'), OFF)
+        await acceptLast()
+        await request(mode('THERM01'), HEAT)
+        await acceptLast()
+        await request(mode('THERM01'), COOL)
+
+        expect(sent()).toEqual(['COOL 25', 'OFF 25', 'HEAT 21', 'COOL 25'])
+      })
+    })
+
+    it('keeps a temperature that was set while the thermostat was off', async () => {
+      await deliver(switchedOff('THERM01'))
+      await request(target('THERM01'), 24)
+      await acceptLast()
+      // Nest has not reported it yet.
+      await expect(target('THERM01').handleGetRequest()).resolves.toBe(24)
+      await request(mode('THERM01'), api.hap.Characteristic.TargetHeatingCoolingState.HEAT)
+
+      expect(sent()).toEqual(['OFF 24', 'HEAT 24'])
+    })
+
+    it('does not repeat a change that hung once the same change was made again', async () => {
+      const { OFF, HEAT } = api.hap.Characteristic.TargetHeatingCoolingState
+      await deliver(switchedOff('THERM01'))
+      const first = await request(mode('THERM01'), HEAT)
+      await jest.advanceTimersByTimeAsync(5_000)
+      const second = await request(mode('THERM01'), HEAT)
+      await acceptLast()
+      expect([first.outcome, second.outcome]).toEqual(['done', 'done'])
+      await deliver(thermostat('THERM01'))
+
+      // Somebody switches it off at the wall. The first request is still open.
+      await deliver(switchedOff('THERM01'))
+      await jest.advanceTimersByTimeAsync(2 * BATCH_UPDATE_TIMEOUT_MS)
+
+      expect(sent()).toEqual(['HEAT 21', 'HEAT 21'])
+      await expect(mode('THERM01').handleGetRequest()).resolves.toBe(OFF)
+    })
+
+    it('does not keep the other rooms waiting for Eco while one thermostat hangs', async () => {
+      const others = ['THERM02', 'THERM03', 'THERM04']
+      await deliver(...others.flatMap((id) => [thermostat(id), ecoTrait(id, 'OFF')]), ecoTrait('THERM01', 'ON'))
+      await request(target('THERM01'), 22)
+      const house = await request(eco(GLOBAL_ECO_DEVICE_ID), true)
+      // Two at a time.
+      expect(sent()).toEqual(['eco OFF, HEAT 22', 'eco ON', 'eco ON'])
+      writes[1]?.accept()
+      await acceptLast()
+      expect(sent()).toEqual(['eco OFF, HEAT 22', 'eco ON', 'eco ON', 'eco ON'])
+      await acceptLast()
+
+      await jest.advanceTimersByTimeAsync(SETTLED_MS)
+      writes.forEach((write) => write.accept())
+      await jest.advanceTimersByTimeAsync(1)
+      expect(sent().slice(4)).toEqual(['HEAT 22', 'eco ON'])
+      expect(house.outcome).toBe('done')
+    })
+
+    describe('on a thermostat that only REST reports', () => {
+      beforeEach(async () => {
+        const shared = { target_temperature_type: 'cool', target_temperature: 20, target_temperature_low: 20, target_temperature_high: 24, can_heat: true, can_cool: true }
+        buckets = [
+          ...buckets,
+          { object_key: 'shared.THERM05', object_revision: 1, object_timestamp: 1, value: shared },
+          { object_key: 'device.THERM05', object_revision: 1, object_timestamp: 1, value: { serial_number: 'THERM05' } },
+        ]
+        answerSubscribe(json({ objects: buckets }))
+        await jest.advanceTimersByTimeAsync(SETTLED_MS)
+      })
+
+      it('keeps the cooling setpoint when it is switched off', async () => {
+        await request(mode('THERM05'), api.hap.Characteristic.TargetHeatingCoolingState.OFF)
+
+        expect(sent()).toEqual(['eco OFF, OFF 20'])
+      })
+
+      it('does not wait for a report of Eco, which REST never gives', async () => {
+        isWriteHeld = false
+        const house = await request(eco(GLOBAL_ECO_DEVICE_ID), true)
+        await deliver(ecoTrait('THERM01', 'ON'))
+        await jest.advanceTimersByTimeAsync(THERMOSTAT_WRITE_ECHO_MAX_MS)
+
+        expect(sent()).toEqual(['eco ON', 'eco ON'])
+        expect(house.outcome).toBe('done')
+        expect(log.warns.filter((line) => line.includes('not confirmed'))).toEqual([])
+      })
     })
 
     it('does not lose an Off when Eco is switched on right after it', async () => {
       await deliver(ecoTrait('THERM01', 'ON'))
       const off = await request(mode('THERM01'), api.hap.Characteristic.TargetHeatingCoolingState.OFF)
       const on = await request(eco('THERM01'), true)
-      await jest.advanceTimersByTimeAsync(SETTLED_MS)
       expect(sent()).toEqual(['eco OFF, OFF 21'])
       await acceptLast()
       await acceptLast()
 
       expect(sent()).toEqual(['eco OFF, OFF 21', 'eco ON'])
+      expect([off.outcome, on.outcome]).toEqual(['done', 'done'])
+    })
+
+    it('sends an Off that hangs again together with the Eco that was switched on after it', async () => {
+      await deliver(ecoTrait('THERM01', 'ON'))
+      const off = await request(mode('THERM01'), api.hap.Characteristic.TargetHeatingCoolingState.OFF)
+      const on = await request(eco('THERM01'), true)
+      await jest.advanceTimersByTimeAsync(SETTLED_MS)
+      writes.forEach((write) => write.accept())
+      await jest.advanceTimersByTimeAsync(1)
+
+      expect(sent()).toEqual(['eco OFF, OFF 21', 'OFF 21', 'eco ON'])
       expect([off.outcome, on.outcome]).toEqual(['done', 'done'])
     })
 

@@ -38,7 +38,6 @@ import {
   type DeviceKind,
   type NestDevice,
   type ReadingSource,
-  type ThermostatState,
 } from './types/device'
 import type { BucketMap, TopazBucket } from './types/nest'
 import {
@@ -49,21 +48,17 @@ import {
   NestError,
   NetworkError,
   TimeoutError,
-  WriteReplacedError,
   isFatalTransportError,
 } from './errors'
 import { NestTransport } from './api/transport'
 import { FileCookieStore } from './api/cookie-store'
 import { GoogleAuth } from './api/google-auth'
+import { WritePace } from './api/thermostat-queue'
 import { SignInRefusals } from './api/sign-in-refusals'
 import type { TraitUpdate } from './api/protobuf'
 import { NestSignals, PAGERDUTY_STARTUP_LOG, type StopReason } from './nest-signals'
 import { PagerDutySignals } from './pagerduty-signals'
-import {
-  buildThermostatSetpointWrite,
-  type SetpointPatch,
-  type ThermostatSetpointWrite,
-} from './api/thermostat-write'
+import type { ThermostatSetpointWrite } from './api/thermostat-write'
 import {
   DiagnosticsCollector,
   type DiagnosticsReaders,
@@ -178,17 +173,6 @@ function isParseableJson(value: string): boolean {
   }
 }
 
-interface EcoCommand {
-  readonly ecoOn: boolean
-  /** The HomeKit request it came with, see {@link MyNestPlatform.currentRequest}. */
-  readonly request: number
-  /**
-   * Whether Nest took it. An "Eco off" can end together with the change that
-   * carried it, and then the next change has to send it again.
-   */
-  isTaken: boolean
-}
-
 export class MyNestPlatform implements DynamicPlatformPlugin {
   readonly Service: typeof Service
   readonly Characteristic: typeof Characteristic
@@ -205,17 +189,6 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
   readonly #handlers = new Map<string, NestAccessory<unknown>>()
   /** Optional house-wide Eco switch (not a Nest device). */
   #globalEco: GlobalEcoAccessory | null = null
-  /**
-   * What the newest command asked of each thermostat's Eco mode.
-   *
-   * A house-wide command reaches the thermostats a few at a time, so a newer
-   * command can overtake it. The older one then skips that thermostat.
-   */
-  readonly #newestEcoCommand = new Map<string, EcoCommand>()
-  /** Number of the last HomeKit request that changed something, see {@link currentRequest}. */
-  #requestNumber = 0
-  #isRequestOpen = false
-
   readonly #observe = new ObserveState((cap) => {
     this.#log.warn(
       `Observe: tracking ${cap} resources, ignoring the rest`,
@@ -378,21 +351,6 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
     return [...this.#lastInventory?.thermostats.values() ?? []]
       .filter((device) => device.identity.sources.observe)
       .map((device) => device.identity.id)
-  }
-
-  /**
-   * Number of the HomeKit request that is being handled.
-   *
-   * HAP starts every change of one request in the same tick, so the changes of
-   * a scene share a number and none of them is newer than the others.
-   */
-  currentRequest(): number {
-    if (!this.#isRequestOpen) {
-      this.#isRequestOpen = true
-      this.#requestNumber++
-      setImmediate(() => { this.#isRequestOpen = false })
-    }
-    return this.#requestNumber
   }
 
   async #start(): Promise<void> {
@@ -1047,72 +1005,29 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
   }
 
   /**
-   * Apply a HomeKit-originated thermostat change via Nest BatchUpdateState.
+   * Send a mode or setpoint write. The caller has checked that control is on.
    *
-   * No-ops when control is disabled so characteristics can stay writable for
-   * HomeKit presentation without guessing at HVAC writes. The accessory logs
-   * the user-facing success / ignore line.
-   *
-   * @param readState The state to change. Read again each time the write goes
-   *   out, see {@link NestTransport.updateThermostatSettings}.
-   * @param request The HomeKit request the change came with, from
-   *   {@link currentRequest}.
-   * @returns The write that was sent, or `null` when control is off.
+   * @param build Makes the write, see {@link NestTransport.updateThermostatSettings}.
+   * @param signal Ends it, when a newer write takes its place.
+   * @returns The write that Nest accepted.
    */
   async applyThermostatWrite(
-    deviceId: string,
-    readState: () => ThermostatState,
-    patch: SetpointPatch,
-    request: number,
-  ): Promise<ThermostatSetpointWrite | null> {
-    if (!this.#config?.allowThermostatControl) {
-      return null
-    }
-
-    const transport = this.#transport
-    if (!transport) {
-      throw new ConfigurationError('Nest transport is not running')
-    }
-
-    // A manual change ends Eco. An older "Eco on" can still be on its way, and
-    // then Nest does not report Eco yet. One from the same request is a scene
-    // that asks for both, so Eco stays.
-    const eco = this.#newestEcoCommand.get(deviceId)
-    const isNewer = eco === undefined || request > eco.request
-    const isEcoActive = eco?.ecoOn ? isNewer : eco?.isTaken === false || readState().isEcoActive
-    const command: EcoCommand = { ecoOn: false, request, isTaken: isEcoActive === false }
-    if (isNewer) {
-      this.#newestEcoCommand.set(deviceId, command)
-    }
-
-    const write = await transport.updateThermostatSettings(
-      () => buildThermostatSetpointWrite(toResourceId(deviceId), { ...readState(), isEcoActive }, patch),
-      patch.mode === 'off',
-    )
-    command.isTaken = true
-    return write
+    build: () => ThermostatSetpointWrite,
+    signal: AbortSignal,
+  ): Promise<ThermostatSetpointWrite> {
+    return this.#requireTransport().updateThermostatSettings(build, signal)
   }
 
-  /**
-   * Set Eco on one thermostat via Nest BatchUpdateState.
-   *
-   * @returns `true` when a Nest write was sent; `false` when control is off.
-   */
-  async applyEcoWrite(deviceId: string, ecoOn: boolean): Promise<boolean> {
-    if (!this.#config?.allowThermostatControl) {
-      return false
-    }
+  /** Set Eco on one thermostat. The same terms as {@link applyThermostatWrite}. */
+  async applyEcoWrite(deviceId: string, ecoOn: boolean, signal: AbortSignal): Promise<void> {
+    await this.#requireTransport().updateEcoMode(toResourceId(deviceId), ecoOn, signal)
+  }
 
-    const transport = this.#transport
-    if (!transport) {
+  #requireTransport(): NestTransport {
+    if (!this.#transport) {
       throw new ConfigurationError('Nest transport is not running')
     }
-
-    const command: EcoCommand = { ecoOn, request: this.currentRequest(), isTaken: false }
-    this.#newestEcoCommand.set(deviceId, command)
-    await transport.updateEcoMode(toResourceId(deviceId), ecoOn)
-    command.isTaken = true
-    return true
+    return this.#transport
   }
 
   /**
@@ -1128,10 +1043,7 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
       return false
     }
 
-    const transport = this.#transport
-    if (!transport) {
-      throw new ConfigurationError('Nest transport is not running')
-    }
+    this.#requireTransport()
 
     // Live handlers only — cached ghosts awaiting prune must not fail the batch.
     // `context` is optional-chained because Homebridge assigns it verbatim from
@@ -1142,10 +1054,12 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
       .filter((context): context is AccessoryContext => (
         context?.kind === 'thermostat' && context.synthetic !== 'global_eco'
       ))
-    const thermostats = known.filter((context) => this.#handlers.has(context.deviceId))
-    const deviceIds = thermostats.map((context) => context.deviceId)
+    const thermostats = known.flatMap(({ deviceId, displayName }) => {
+      const handler = this.#handlers.get(deviceId)
+      return handler instanceof ThermostatAccessory ? [{ handler, displayName }] : []
+    })
 
-    if (deviceIds.length === 0) {
+    if (thermostats.length === 0) {
       throw new Error('no thermostats to update')
     }
     // Until the first snapshot settles, a cached thermostat without a handler is
@@ -1154,26 +1068,11 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
     if (!this.#hasSettledObserveSnapshot && thermostats.length < known.length) {
       throw new Error('Nest has not listed every thermostat yet')
     }
-    const request = this.currentRequest()
-    for (const deviceId of deviceIds) {
-      this.#newestEcoCommand.set(deviceId, { ecoOn, request, isTaken: false })
-    }
 
-    // Bounded fan-out: these are unguarded writes to a private Nest gateway.
-    const results: PromiseSettledResult<void>[] = []
-    for (let index = 0; index < deviceIds.length; index += ECO_WRITE_CONCURRENCY) {
-      const batch = deviceIds.slice(index, index + ECO_WRITE_CONCURRENCY)
-      results.push(...await Promise.allSettled(
-        batch.map(async (deviceId) => {
-          const command = this.#newestEcoCommand.get(deviceId)
-          if (command?.ecoOn !== ecoOn) {
-            throw new WriteReplacedError()
-          }
-          await transport.updateEcoMode(toResourceId(deviceId), ecoOn)
-          command.isTaken = true
-        }),
-      ))
-    }
+    // Every thermostat gets the change now, so that a newer one for the same
+    // thermostat finds it. The writes go out a few at a time.
+    const pace = new WritePace(ECO_WRITE_CONCURRENCY)
+    const results = await Promise.allSettled(thermostats.map(({ handler }) => handler.change({ ecoOn }, pace)))
 
     let failedCount = 0
     for (const [index, result] of results.entries()) {
@@ -1185,7 +1084,7 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
     }
 
     if (failedCount > 0) {
-      throw new Error(`${failedCount} of ${deviceIds.length} thermostats failed`)
+      throw new Error(`${failedCount} of ${thermostats.length} thermostats failed`)
     }
 
     return true

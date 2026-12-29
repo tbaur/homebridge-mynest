@@ -34,7 +34,6 @@ import {
   SESSION_REJECT_GRACE_MS,
   SESSION_RENEWAL_RETRY_MS,
   STATUS_HEARTBEAT_MS,
-  WRITE_HEAD_START_MS,
   type NestEndpoints,
 } from '../settings'
 import {
@@ -46,7 +45,6 @@ import {
   NetworkError,
   RateLimitError,
   TimeoutError,
-  WriteReplacedError,
   isCircuitBreakerFailure,
   isFatalTransportError,
   isTemporaryRefusal,
@@ -205,33 +203,6 @@ export interface TransportStatus {
   }
 }
 
-/** A thermostat write that has not finished. */
-interface ActiveWrite {
-  /** What it sets, as setting → value. */
-  readonly sets: ReadonlyMap<string, string>
-  readonly replaced: AbortController
-  /** Resolves once it is over, whichever way it ended. */
-  readonly done: Promise<void>
-}
-
-/** The part of a setting's name that marks a mode and its setpoints. */
-const SETPOINT_SETTING = '/setpoint'
-
-/** Whether two writes set the same thing to different values. */
-function isContradicted(older: ActiveWrite, sets: ReadonlyMap<string, string>): boolean {
-  return [...sets].some(([setting, value]) => older.sets.has(setting) && older.sets.get(setting) !== value)
-}
-
-/**
- * Whether a newer write can take an older one's place.
- *
- * An Eco change cannot take the place of a mode or setpoint, even when that
- * write also sets Eco. Ending it would lose an "off".
- */
-function isReplaceable(older: ActiveWrite, sets: ReadonlyMap<string, string>): boolean {
-  return [...older.sets.keys()].every((setting) => !setting.endsWith(SETPOINT_SETTING) || sets.has(setting))
-}
-
 /** Owns the Nest session and both read loops. */
 export class NestTransport {
   readonly #options: NestTransportOptions
@@ -294,8 +265,6 @@ export class NestTransport {
   #readingsExpiryTimer: NodeJS.Timeout | null = null
   /** A renewal that failed while the token still works is not tried again before this. */
   #nextRenewalAt = 0
-  /** Writes in progress, so a newer one can end those it contradicts. */
-  readonly #activeWrites = new Set<ActiveWrite>()
   #wasRestAlarmFeedAvailable = false
   /** True after this process has logged that the alarm feed went unavailable. */
   #announcedAlarmFeedDown = false
@@ -544,94 +513,42 @@ export class NestTransport {
    * Nest's own web app uses. Callers should already have gated on
    * `allowThermostatControl`.
    *
-   * @param build Makes the write from what Nest reports now. Called again each
-   *   time it goes out, because a write can wait, or be retried half a minute
-   *   later, and someone can switch the thermostat off in between.
-   * @param isUrgent Send it now, and end an older write that contradicts it. For
-   *   an "off".
+   * Writes to one thermostat have to come one at a time, see
+   * {@link ThermostatQueue}. Two that overlap can land in either order.
+   *
+   * @param build Makes the write from what Nest reports now. Called for every
+   *   attempt, because one can come half a minute after the last, and someone can
+   *   switch the thermostat off in between.
+   * @param signal Ends the write.
    * @returns The write that Nest accepted.
-   * @throws {WriteReplacedError} When a newer write for the same thermostat
-   *   took this one's place.
    */
   async updateThermostatSettings(
     build: () => ThermostatSetpointWrite,
-    isUrgent: boolean,
+    signal: AbortSignal,
   ): Promise<ThermostatSetpointWrite> {
     let write = build()
-    const { resourceId, mode, targetTemperatureHeatC: heat, targetTemperatureCoolC: cool } = write
-    const sets = new Map([[`${resourceId}${SETPOINT_SETTING}`, `${mode} ${heat} ${cool}`]])
-    if (write.clearEco) {
-      sets.set(`${resourceId}/eco`, 'false')
-    }
-    await this.#runNewestWrite(sets, isUrgent, (signal) => this.#postBatchUpdate(
+    await this.#postBatchUpdate(
       () => {
         write = build()
         return encodeTargetTemperatureBatchUpdate(write)
       },
       'cannot write thermostat settings',
       signal,
-    ))
+    )
     return write
   }
 
-  /**
-   * Push Eco on/off through BatchUpdateState for one thermostat.
-   *
-   * @throws {WriteReplacedError} When a newer write for the same thermostat
-   *   took this one's place.
-   */
-  async updateEcoMode(resourceId: string, ecoOn: boolean): Promise<void> {
-    const sets = new Map([[`${resourceId}/eco`, String(ecoOn)]])
-    await this.#runNewestWrite(sets, false, (signal) => this.#postBatchUpdate(
+  /** Push Eco on/off through BatchUpdateState for one thermostat. */
+  async updateEcoMode(resourceId: string, ecoOn: boolean, signal: AbortSignal): Promise<void> {
+    await this.#postBatchUpdate(
       () => encodeEcoModeBatchUpdate(resourceId, ecoOn),
       'cannot write thermostat Eco mode',
       signal,
-    ))
-  }
-
-  /**
-   * Run a write after every older one that sets the same thing differently.
-   *
-   * An older write that finishes after a newer one would undo what the user
-   * asked for last. So it goes first, and one that takes too long is ended when
-   * the newer one can take its place. An urgent write ends it at once. Writes
-   * that agree are left alone: a scene that turns Eco off and sets a temperature
-   * sends "Eco off" twice.
-   */
-  async #runNewestWrite(
-    sets: ReadonlyMap<string, string>,
-    isUrgent: boolean,
-    send: (signal: AbortSignal) => Promise<void>,
-  ): Promise<void> {
-    const contradicted = [...this.#activeWrites].filter((older) => isContradicted(older, sets))
-    const replaced = new AbortController()
-    const run = async (): Promise<void> => {
-      for (const older of contradicted) {
-        if (!isReplaceable(older, sets)) {
-          await older.done
-        } else if (!isUrgent) {
-          await Promise.race([older.done, sleep(WRITE_HEAD_START_MS, this.#abort.signal)])
-        }
-        older.replaced.abort()
-      }
-      replaced.signal.throwIfAborted()
-      await send(replaced.signal)
-    }
-
-    const result = run()
-    const active: ActiveWrite = { sets, replaced, done: result.catch(() => undefined) }
-    this.#activeWrites.add(active)
-    try {
-      await result
-    } catch (error) {
-      throw replaced.signal.aborted ? new WriteReplacedError() : error
-    } finally {
-      this.#activeWrites.delete(active)
-    }
+    )
   }
 
   /** @param encode Makes the body. Called for every attempt. */
-  async #postBatchUpdate(encode: () => Buffer, stoppedMessage: string, replaced: AbortSignal): Promise<void> {
+  async #postBatchUpdate(encode: () => Buffer, stoppedMessage: string, ended: AbortSignal): Promise<void> {
     if (this.#isStopped) {
       throw new ConfigurationError(`Nest transport is stopped; ${stoppedMessage}`)
     }
@@ -640,7 +557,7 @@ export class NestTransport {
     // while the current token still works.
     const session = this.#unexpiredSession() ?? await this.#ensureSession()
     const started = Date.now()
-    const signal = AbortSignal.any([this.#abort.signal, replaced])
+    const signal = AbortSignal.any([this.#abort.signal, ended])
 
     try {
       // Retried on transport-level failures only. BatchUpdateState setpoint and

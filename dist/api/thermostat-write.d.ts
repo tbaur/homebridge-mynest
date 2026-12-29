@@ -38,66 +38,79 @@ export interface ThermostatSetpointWrite {
      */
     readonly clearEco: boolean;
 }
-/** What a write changes on a thermostat, as the parts of its state that differ. */
-export type SentChange = Partial<Pick<ThermostatState, 'mode' | 'lastHvacMode' | 'targetTemperatureLowC' | 'targetTemperatureHighC' | 'isEcoActive'>>;
-/** What HomeKit asked to change. Everything left out stays as it is. */
-export type SetpointPatch = Partial<{
+/** What HomeKit asked to change in one request. Everything left out stays as it is. */
+export type ThermostatPatch = Partial<{
     mode: HvacMode;
     targetTemperatureC: number;
     targetTemperatureLowC: number;
     targetTemperatureHighC: number;
+    ecoOn: boolean;
 }>;
+/**
+ * What has to change on a thermostat, as the parts of its state.
+ *
+ * A HomeKit temperature means another bound in each mode, so it can only be
+ * read together with the mode that was shown at that moment. A bound means the
+ * same later on. Two changes in a row are therefore one object spread over the
+ * other, whatever happened in between.
+ */
+export type ThermostatChange = Partial<Pick<ThermostatState, 'mode' | 'lastHvacMode' | 'targetTemperatureLowC' | 'targetTemperatureHighC' | 'isEcoActive'>> & {
+    /** In range mode, the bound that gives way when the other one comes too close. */
+    readonly yields?: 'low' | 'high';
+};
 /** Whether Nest has reported every setpoint that a mode runs on. */
 export declare function isSetpointReported(state: ThermostatState, mode: Exclude<HvacMode, 'off'>): boolean;
+/** The mode whose setpoints count. A thermostat that is off keeps those of the mode it goes back to. */
+export declare function readActiveMode(state: ThermostatState): Exclude<HvacMode, 'off'>;
 /**
- * Merge a HomeKit-driven patch onto the last Nest thermostat state.
+ * Read what a HomeKit request asks for.
+ *
+ * Only what the user changed. A write also carries the rest, but someone can
+ * change that at the wall before it goes out.
+ *
+ * @param shown The thermostat as the user sees it, with every earlier change.
+ */
+export declare function readChange(shown: ThermostatState, patch: ThermostatPatch): ThermostatChange;
+/** Whether a change needs a setpoint write, and not only one of Eco. */
+export declare function hasSetpoints(change: ThermostatChange): boolean;
+/** A state as it will be once a change lands. */
+export declare function applyChange(state: ThermostatState, change: ThermostatChange): ThermostatState;
+/**
+ * Build the write that makes a change.
  *
  * Always produces both heat and cool floats: Nest's trait carries the pair
  * even on heat-only equipment, and omitting one can bounce the other bound.
  *
- * The bound the user actually moved is authoritative. When honouring it would
- * cross the other bound, the *untouched* one yields — sending a value the user
- * did not ask for is worse than moving a bound they were not looking at, and
- * the Home app shows their requested number either way.
+ * Nest wants a gap between the two. When it is too small, the bound that the
+ * mode runs on stays, because that is the one the user sees and feels. In range
+ * mode both count, and the one that the user moved last stays.
+ *
+ * @param state What the thermostat is set to now.
  */
-export declare function buildThermostatSetpointWrite(resourceId: string, state: ThermostatState, patch: SetpointPatch): ThermostatSetpointWrite;
-/** The parts of a change that a state does not have yet. */
-export declare function readOutstandingChange(state: ThermostatState, change: SentChange): SentChange;
+export declare function buildThermostatSetpointWrite(resourceId: string, state: ThermostatState, change: ThermostatChange): ThermostatSetpointWrite;
+/** The parts of a change that a state does not have yet. Eco is confirmed on its own. */
+export declare function readOutstandingChange(state: ThermostatState, change: ThermostatChange): ThermostatChange;
 /** Whether Nest reports another mode or bound than it did. */
 export declare function hasOtherSetpoints(state: ThermostatState, before: ThermostatState): boolean;
 /**
- * What a write changes on the state that it was built from.
+ * The mode and bounds that a write changed.
  *
- * A write always carries the mode and both bounds. Only the ones that it
- * changes are the user's. The rest is what Nest had reported, and someone can
- * change that at the wall before Nest reports the write.
- */
-export declare function readSentChange(state: ThermostatState, write: ThermostatSetpointWrite): SentChange;
-/**
- * Nest state as it will be once a sent change lands.
+ * What the change asked for, and a bound that had to give way for it. The rest
+ * of the write is what Nest had reported, and that can change at the wall
+ * before Nest reports the write.
  *
- * Nest echoes a write through Observe some time after BatchUpdateState
- * returns. A second HomeKit change in between must build on the first one,
- * or it re-sends the old mode or bound and undoes it.
+ * @param state The state that the write was built on.
  */
-export declare function applySentChange(state: ThermostatState, change: SentChange): ThermostatState;
+export declare function readSentSetpoints(state: ThermostatState, change: ThermostatChange, write: ThermostatSetpointWrite): ThermostatChange;
 /**
- * State as it will be once a HomeKit change lands.
- *
- * Eco stays as it is, so that a write built on the result still clears it if
- * this change never reaches Nest.
- */
-export declare function applyChange(state: ThermostatState, patch: SetpointPatch): ThermostatState;
-/** Whether a state still has what a change asked for, so that making it again alters nothing. */
-export declare function isChangeIncluded(state: ThermostatState, patch: SetpointPatch): boolean;
-/**
- * Whether Nest has reported everything of a change that its mode runs on.
+ * Whether Nest has reported everything of a change that a mode runs on.
  *
  * Nest does not have to report a bound that the mode does not use.
  *
  * @param outstanding The parts that Nest has not reported yet.
+ * @param active The mode whose setpoints count, see {@link readActiveMode}.
  */
-export declare function isSentChangeConfirmed(outstanding: SentChange, mode: HvacMode): boolean;
+export declare function isSentChangeConfirmed(outstanding: ThermostatChange, active: Exclude<HvacMode, 'off'>): boolean;
 /**
  * Homebridge info line for a successful HomeKit-driven Nest write.
  *

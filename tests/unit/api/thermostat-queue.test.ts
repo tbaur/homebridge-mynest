@@ -1,0 +1,210 @@
+/**
+ * Copyright (c) 2026 tbaur
+ *
+ * Licensed under the Apache License, Version 2.0
+ * See LICENSE file for full license text
+ *
+ * @fileoverview Which of two overlapping thermostat changes goes out, and when.
+ */
+
+import { ThermostatQueue, WritePace, type QueuedWrite } from '../../../src/api/thermostat-queue'
+import type { ThermostatChange } from '../../../src/api/thermostat-write'
+import { WRITE_HANG_MS } from '../../../src/settings'
+
+interface OpenWrite {
+  readonly change: ThermostatChange
+  readonly signal: AbortSignal
+  readonly accept: () => void
+  readonly fail: () => void
+}
+
+describe('ThermostatQueue', () => {
+  let sent: OpenWrite[]
+  let outcomes: Record<string, string>
+  let answered: Array<string | undefined>
+  let queue: ThermostatQueue
+
+  beforeEach(() => {
+    jest.useFakeTimers({ now: 0 })
+    sent = []
+    outcomes = {}
+    answered = []
+    queue = createQueue()
+  })
+
+  afterEach(() => {
+    jest.useRealTimers()
+  })
+
+  /** Writes stay open until the test answers them. An ended one rejects, as a request does. */
+  function createQueue(): ThermostatQueue {
+    return new ThermostatQueue((change, signal) => new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(new Error('aborted')))
+      sent.push({ change, signal, accept: resolve, fail: () => reject(new Error('Nest 503')) })
+    }), (_change, failure) => { answered.push(failure?.message) })
+  }
+
+  const flush = (): Promise<void> => jest.advanceTimersByTimeAsync(0)
+
+  function write(label: string, change: ThermostatChange, options: Partial<QueuedWrite> = {}): QueuedWrite {
+    const settle = (failure?: Error): void => { outcomes[label] = failure?.message ?? 'done' }
+    return { change, requests: [{ ecoOn: change.isEcoActive, settle }], ...options }
+  }
+  const heat = (celsius: number): ThermostatChange => ({ targetTemperatureLowC: celsius })
+  const off = (label: string): QueuedWrite => ({ ...write(label, { mode: 'off' }), isUrgent: true })
+  const eco = (label: string, isEcoActive: boolean, options: Partial<QueuedWrite> = {}): QueuedWrite => (
+    write(label, { isEcoActive }, options)
+  )
+  const changes = (): ThermostatChange[] => sent.map(({ change }) => change)
+
+  it('has one write out, and one that every later change joins', async () => {
+    queue.add(write('a', heat(21)))
+    queue.add(write('b', heat(22)))
+    queue.add(write('c', { targetTemperatureHighC: 27 }))
+    queue.add(write('d', heat(23)))
+    expect(changes()).toEqual([heat(21)])
+    expect(queue.pending).toEqual({ targetTemperatureLowC: 23, targetTemperatureHighC: 27 })
+
+    sent[0]?.accept()
+    await flush()
+    expect(outcomes).toEqual({ a: 'done' })
+    expect(changes()).toEqual([heat(21), { targetTemperatureLowC: 23, targetTemperatureHighC: 27 }])
+    sent[1]?.accept()
+    await flush()
+
+    expect(outcomes).toEqual({ a: 'done', b: 'done', c: 'done', d: 'done' })
+    expect(queue.pending).toEqual({})
+  })
+
+  it('ends a write that hangs, and sends what it asked for along with the next one', async () => {
+    queue.add(write('mode', { mode: 'cool' }))
+    await jest.advanceTimersByTimeAsync(WRITE_HANG_MS - 1_000)
+    queue.add(write('target', { targetTemperatureHighC: 24 }))
+    await jest.advanceTimersByTimeAsync(999)
+    expect(sent).toHaveLength(1)
+
+    await jest.advanceTimersByTimeAsync(1)
+    expect(sent[0]?.signal.aborted).toBe(true)
+    expect(changes()[1]).toEqual({ mode: 'cool', targetTemperatureHighC: 24 })
+    expect(outcomes).toEqual({})
+    sent[1]?.accept()
+    await flush()
+
+    expect(outcomes).toEqual({ mode: 'done', target: 'done' })
+    expect(answered).toEqual([undefined])
+  })
+
+  it('does not wait at all for a write that has hung for long', async () => {
+    queue.add(write('older', heat(21)))
+    await jest.advanceTimersByTimeAsync(WRITE_HANG_MS)
+    expect(sent[0]?.signal.aborted).toBe(false)
+    queue.add(write('newer', heat(22)))
+
+    expect(sent).toHaveLength(2)
+    expect(sent[0]?.signal.aborted).toBe(true)
+  })
+
+  it('sends an Off at once, with everything that is still open', async () => {
+    queue.add(write('a', heat(21)))
+    queue.add(write('b', heat(22)))
+    queue.add(off('off'))
+
+    expect(changes()).toEqual([heat(21), { mode: 'off', targetTemperatureLowC: 22 }])
+    expect(sent[0]?.signal.aborted).toBe(true)
+    sent[1]?.accept()
+    await flush()
+    expect(outcomes).toEqual({ a: 'done', b: 'done', off: 'done' })
+  })
+
+  it.each([
+    ['hangs', () => jest.advanceTimersByTimeAsync(WRITE_HANG_MS)],
+    ['fails', async () => { sent[0]?.fail(); await flush() }],
+  ])('does not lose an Off that %s while something newer waits', async (_label, spoil) => {
+    queue.add(off('off'))
+    queue.add(eco('eco', true))
+    await spoil()
+
+    expect(changes()[1]).toEqual({ mode: 'off', isEcoActive: true })
+    sent[1]?.accept()
+    await flush()
+    expect(outcomes).toEqual({ off: 'done', eco: 'done' })
+  })
+
+  it('says that an Eco position failed when something newer replaced it', async () => {
+    queue.add(write('a', heat(21)))
+    queue.add(eco('on', true))
+    queue.add(write('target', { ...heat(22), isEcoActive: false }))
+    expect(outcomes).toEqual({ on: 'replaced by a newer change' })
+
+    sent[0]?.accept()
+    await flush()
+    expect(changes()[1]).toEqual({ targetTemperatureLowC: 22, isEcoActive: false })
+  })
+
+  it('reports every request in a write as failed when nothing newer takes over', async () => {
+    queue.add(write('a', heat(21)))
+    queue.add(write('b', heat(22)))
+    sent[0]?.fail()
+    await flush()
+    expect(outcomes).toEqual({})
+    sent[1]?.fail()
+    await flush()
+
+    expect(outcomes).toEqual({ a: 'Nest 503', b: 'Nest 503' })
+    expect(answered).toEqual(['Nest 503'])
+    expect(sent).toHaveLength(2)
+  })
+
+  it('answers everything and leaves nothing behind when it stops', async () => {
+    queue.add(write('a', heat(21)))
+    queue.add(write('b', heat(22)))
+    queue.stop()
+    queue.add(write('c', heat(23)))
+    await jest.advanceTimersByTimeAsync(WRITE_HANG_MS)
+
+    expect(Object.keys(outcomes)).toEqual(['a', 'b', 'c'])
+    expect(Object.values(outcomes)).not.toContain('done')
+    expect(sent).toHaveLength(1)
+    expect(sent[0]?.signal.aborted).toBe(true)
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  describe('with a pace', () => {
+    it('lets a few out at a time, oldest first', async () => {
+      const pace = new WritePace(2)
+      const rooms = [queue, createQueue(), createQueue(), createQueue()]
+      rooms.forEach((room, index) => room.add(eco(`room ${index}`, true, { pace })))
+      expect(sent).toHaveLength(2)
+
+      sent[0]?.fail()
+      await flush()
+      expect(sent).toHaveLength(3)
+      sent[1]?.accept()
+      sent[2]?.accept()
+      await flush()
+      sent[3]?.accept()
+      await flush()
+
+      expect(outcomes).toEqual({ 'room 0': 'Nest 503', 'room 1': 'done', 'room 2': 'done', 'room 3': 'done' })
+    })
+
+    it('does not keep the others waiting for one that is busy', () => {
+      const pace = new WritePace(1)
+      queue.add(write('busy', heat(21)))
+      queue.add(eco('room 0', true, { pace }))
+      createQueue().add(eco('room 1', true, { pace }))
+
+      expect(changes()).toEqual([heat(21), { isEcoActive: true }])
+    })
+
+    it('sends a newer change at once, although the command was still waiting for its place', () => {
+      const pace = new WritePace(1)
+      createQueue().add(eco('room 0', true, { pace }))
+      queue.add(eco('room 1', true, { pace }))
+      queue.add(eco('own switch', false))
+
+      expect(outcomes).toEqual({ 'room 1': 'replaced by a newer change' })
+      expect(changes()).toEqual([{ isEcoActive: true }, { isEcoActive: false }])
+    })
+  })
+})

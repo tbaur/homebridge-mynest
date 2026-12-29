@@ -14,8 +14,10 @@
  */
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ThermostatAccessory = void 0;
+const thermostat_queue_1 = require("../api/thermostat-queue");
 const thermostat_write_1 = require("../api/thermostat-write");
 const settings_1 = require("../settings");
+const classify_1 = require("../state/classify");
 const sanitizers_1 = require("../utils/sanitizers");
 const base_1 = require("./base");
 /** Midpoint of the two setpoints, used for HomeKit's single target in range mode. */
@@ -42,15 +44,20 @@ function toPublishedSetpoint(celsius) {
     const steps = Math.round((celsius - settings_1.MIN_SETPOINT_C) / settings_1.SETPOINT_STEP_C);
     return (0, thermostat_write_1.clampSetpoint)(steps * settings_1.SETPOINT_STEP_C + settings_1.MIN_SETPOINT_C);
 }
+/** Thermostat control is off in the settings, so nothing malfunctioned. */
+class ControlOffError extends Error {
+    constructor() {
+        super('thermostat control is off, change ignored');
+    }
+}
 class ThermostatAccessory extends base_1.NestAccessory {
     #service;
     #ecoService = null;
     /** Last Eco boolean Nest sent. Keeps a HomeKit read off `null`. */
     #lastEco = undefined;
-    /** Changes that wait for the end of this tick, oldest first. */
-    #queuedChanges = [];
-    /** The newest write that is on its way. */
-    #sending = null;
+    /** The HomeKit request that is being read. Closes at the end of this tick. */
+    #openRequest = null;
+    #queue = new thermostat_queue_1.ThermostatQueue((change, signal) => this.#send(change, signal), (change, failure) => this.#noteAnswered(change, failure));
     #unconfirmedChange = null;
     /** Last Eco position Nest accepted but has not echoed through Observe yet. */
     #unconfirmedEco = null;
@@ -155,8 +162,7 @@ class ThermostatAccessory extends base_1.NestAccessory {
         });
     }
     /**
-     * Send a Nest write when control is enabled; otherwise refuse it so HomeKit
-     * does not keep a slider position Nest never accepted.
+     * Make a change that came from HomeKit's own controls for this thermostat.
      *
      * A refused write and a failed one are different events and must not look
      * alike. Refused means `allowThermostatControl` is off: nothing malfunctioned,
@@ -169,138 +175,150 @@ class ThermostatAccessory extends base_1.NestAccessory {
      * and the deferred refresh pushes a value a tick later: HAP resets the error
      * status on both paths, so it cannot settle into a sticky "No Response".
      */
-    #write(patch) {
-        // HomeKit sends a scene's mode and setpoint as separate `onSet` calls in
-        // the same tick. Merged here, they become one Nest write; sent apart, each
-        // carries the other's old value and the last one to land wins.
-        const request = this.platform.currentRequest();
-        return new Promise((resolve, reject) => {
-            const settle = (failure) => {
-                if (failure) {
-                    reject(failure);
-                }
-                else {
-                    resolve();
-                }
-            };
-            this.#queuedChanges.push({ patch, request, settle, isTaken: false });
-            if (this.#queuedChanges.length === 1) {
-                setImmediate(() => { void this.#sendQueuedChanges(); });
-            }
-        });
-    }
-    /**
-     * Send the queued changes, on top of a write that is still on its way.
-     *
-     * The transport lets the older write finish first, unless it hangs or the new
-     * one is an "off". It is then ended, so the new write includes what it asked
-     * for. A change that the new one leaves out never reached Nest, and HomeKit is
-     * told that it failed.
-     */
-    async #sendQueuedChanges() {
-        const queued = this.#queuedChanges.splice(0);
-        const older = this.#sending;
-        const olderChanges = older?.changes ?? [];
-        // From what Nest reports now, not from when the older write started. Someone
-        // can have switched the thermostat off since.
-        const readBase = () => olderChanges
-            .filter((change) => !change.isTaken)
-            .reduce((state, change) => (0, thermostat_write_1.applyChange)(state, change.patch), this.#writeBaseState());
-        const base = readBase();
-        const patch = queued.reduce((merged, change) => ({ ...merged, ...change.patch }), {});
-        const refusal = this.#findRefusal(base, patch);
-        if (refusal !== undefined) {
-            // Only the new changes. The write that is on its way stays on its way.
-            this.#failChanges(queued, `update failed: ${refusal}`);
-            return;
-        }
-        const state = (0, thermostat_write_1.applyChange)(base, patch);
-        const sending = {
-            changes: [...olderChanges.filter((change) => (0, thermostat_write_1.isChangeIncluded)(state, change.patch)), ...queued],
-            next: null,
-        };
-        if (older) {
-            older.next = sending;
-        }
-        this.#sending = sending;
+    async #write(patch) {
         try {
-            const isSent = await this.#sendWrite(readBase, patch, Math.max(...queued.map((change) => change.request)));
-            if (isSent) {
-                for (const change of sending.changes) {
-                    change.isTaken = true;
-                    change.settle();
-                }
-            }
-            else {
-                this.#failChanges(sending.changes, 'thermostat control is off, change ignored', 'NOT_ALLOWED_IN_CURRENT_STATE');
-            }
+            await this.change(patch);
         }
         catch (error) {
-            const reason = `update failed: ${(0, sanitizers_1.sanitizeError)(error)}`;
-            const { next } = sending;
-            if (next) {
-                // The next write shows its own values, so nothing is taken back here.
-                this.log.debug(`${this.identity.name}: ${reason}`);
-                sending.changes.filter((change) => !next.changes.includes(change))
-                    .forEach((change) => change.settle(this.#toHapError('SERVICE_COMMUNICATION_FAILURE')));
-            }
-            else {
-                this.#failChanges(sending.changes, reason);
-            }
-        }
-        finally {
-            if (this.#sending === sending) {
-                this.#sending = null;
-            }
+            throw this.#toHapError(error);
         }
     }
     /**
-     * Why a change must not be sent now, or `undefined` when it can be.
+     * `HapStatusError` rather than the Nest error: rethrowing that would put a
+     * stack trace in the Homebridge log through HAP's unhandled-error path, and
+     * Nest's message is already logged without the token in it.
+     */
+    #toHapError(error) {
+        const { HAPStatus, HapStatusError } = this.platform.api.hap;
+        return new HapStatusError(error instanceof ControlOffError
+            ? HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE
+            : HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    }
+    /**
+     * Change the thermostat. Resolves once Nest took it.
+     *
+     * HomeKit sends a scene's mode, setpoints and Eco as separate `onSet` calls in
+     * the same tick. Read together here, they become one change: a temperature is
+     * for the mode that it came with, and an Eco that it came with stays on.
+     *
+     * What overlaps with another change is up to {@link ThermostatQueue}.
+     *
+     * @param pace For a command to the whole house. A request that also holds a
+     *   change of this thermostat alone does not have to keep it.
+     */
+    change(patch, pace) {
+        return new Promise((resolve, reject) => {
+            if (!this.#openRequest) {
+                this.#openRequest = { patch: {}, requests: [], pace };
+                setImmediate(() => this.#closeRequest());
+            }
+            const open = this.#openRequest;
+            open.patch = { ...open.patch, ...patch };
+            open.pace &&= pace;
+            open.requests.push({
+                ecoOn: patch.ecoOn,
+                settle: (failure) => failure ? reject(failure) : resolve(),
+            });
+        });
+    }
+    /** Pass the request on, unless it must not be sent. */
+    #closeRequest() {
+        const open = this.#openRequest;
+        this.#openRequest = null;
+        if (!open) {
+            return;
+        }
+        if (!this.config.allowThermostatControl) {
+            this.#refuse(open.requests, new ControlOffError());
+            return;
+        }
+        let { patch, requests } = open;
+        // What the user sees, with every change that is still on its way.
+        const shown = (0, thermostat_write_1.applyChange)(this.#writeBaseState(), this.#queue.pending);
+        const refusal = this.#findRefusal(shown, patch);
+        if (refusal !== undefined) {
+            this.#refuse(requests.filter(({ ecoOn }) => ecoOn === undefined), new Error(`update failed: ${refusal}`));
+            // Eco needs neither the mode nor the setpoints.
+            requests = requests.filter(({ ecoOn }) => ecoOn !== undefined);
+            patch = { ecoOn: patch.ecoOn };
+        }
+        if (requests.length > 0) {
+            this.#queue.add({
+                change: (0, thermostat_write_1.readChange)(shown, patch),
+                requests,
+                isUrgent: patch.mode === 'off',
+                pace: open.pace,
+            });
+        }
+    }
+    /**
+     * Why a request must not be sent now, or `undefined` when it can be.
      *
      * Nest takes the mode and the setpoints in one write, so a change of one
      * sends what is known of the other. An old mode could start a system that
      * someone has switched off, and an old or made-up setpoint would overwrite
      * the real one. Off is always sent, because leaving the heat on is worse.
      */
-    #findRefusal(base, patch) {
-        if (patch.mode === 'off') {
+    #findRefusal(shown, patch) {
+        const { ecoOn: _eco, mode, ...temperatures } = patch;
+        if (mode === 'off' || (mode === undefined && Object.keys(temperatures).length === 0)) {
             return undefined;
         }
-        if (patch.mode === undefined) {
-            return this.#isCurrent() && base.mode !== undefined
+        if (mode === undefined) {
+            return this.#isCurrent() && shown.mode !== undefined
                 ? undefined
                 : 'the current mode is not known, so the temperature was not sent';
         }
-        return this.#isCurrent() && (0, thermostat_write_1.isSetpointReported)(this.state, patch.mode)
+        return this.#isCurrent() && (0, thermostat_write_1.isSetpointReported)(this.state, mode)
             ? undefined
             : 'the current setpoints are not known, so the mode was not sent';
     }
-    /** @returns `false` when thermostat control is off and nothing was sent. */
-    async #sendWrite(readBase, patch, request) {
-        // With Eco unknown, "Eco off" is a precaution that Nest may never echo.
-        const isEcoKnown = readBase().isEcoActive !== undefined;
-        let reported = this.state;
-        let base = readBase();
-        const write = await this.platform.applyThermostatWrite(this.deviceId, () => {
-            reported = this.state;
-            base = readBase();
-            return base;
-        }, patch, request);
-        if (!write) {
-            return false;
+    /** Tell HomeKit that a request was not sent, and show Nest's values again. */
+    #refuse(requests, reason) {
+        this.log.warn(`${this.identity.name}: ${reason.message}`);
+        requests.forEach((request) => request.settle(reason));
+        this.#refreshSoon();
+    }
+    /** Send a change, as one write or as two when it also turns Eco on. */
+    async #send(change, signal) {
+        const { isEcoActive } = change;
+        const isSetpointWrite = (0, thermostat_write_1.hasSetpoints)(change);
+        const writes = [];
+        if (isSetpointWrite) {
+            writes.push(this.#sendSetpoints(change, signal));
         }
+        // An "Eco off" goes along with the setpoints.
+        if (isEcoActive !== undefined && (isEcoActive || !isSetpointWrite)) {
+            writes.push(this.#sendEco(isEcoActive, signal));
+        }
+        // Both have to be over before the next change can go out.
+        const failed = (await Promise.allSettled(writes)).find((result) => result.status === 'rejected');
+        if (failed) {
+            this.log.debug(`${this.identity.name}: write failed: ${(0, sanitizers_1.sanitizeError)(failed.reason)}`);
+            throw failed.reason;
+        }
+    }
+    async #sendEco(ecoOn, signal) {
+        await this.platform.applyEcoWrite(this.deviceId, ecoOn, signal);
+        // Only Observe carries Eco, so without it nothing would ever confirm this.
+        if (this.identity.sources.observe) {
+            this.#awaitEcoEcho(ecoOn);
+        }
+    }
+    async #sendSetpoints(change, signal) {
+        let base = this.#writeBaseState();
+        const isEcoKnown = base.isEcoActive !== undefined;
+        // Built again for every attempt, from what Nest reports by then. Someone can
+        // have changed the rest at the wall.
+        const write = await this.platform.applyThermostatWrite(() => {
+            base = this.#writeBaseState();
+            return (0, thermostat_write_1.buildThermostatSetpointWrite)((0, classify_1.toResourceId)(this.deviceId), base, change);
+        }, signal);
         this.log.info(`${this.identity.name}: ${(0, thermostat_write_1.formatThermostatUpdateLog)(write)}`);
-        // Everything that differs is the user's: from what Nest reported, with what
-        // is unconfirmed now, and from the state that this write was built on. Nest
-        // can take or report an older change while this one is on its way.
         const older = this.#unconfirmedChange;
         this.#unconfirmedChange = {
-            change: {
-                ...older?.change,
-                ...(0, thermostat_write_1.readSentChange)((0, thermostat_write_1.applySentChange)(reported, older?.change ?? {}), write),
-                ...(0, thermostat_write_1.readSentChange)(base, write),
-            },
-            mode: write.mode,
+            change: { ...older?.change, ...(0, thermostat_write_1.readSentSetpoints)(base, change, write) },
+            active: (0, thermostat_write_1.readActiveMode)({ mode: write.mode, lastHvacMode: write.standbyMode }),
             sentAtMs: Date.now(),
             stale: older ? older.stale ?? this.state : null,
         };
@@ -309,28 +327,24 @@ class ThermostatAccessory extends base_1.NestAccessory {
             this.#unconfirmedChange = null;
             return isReported;
         });
+        // With Eco unknown, "Eco off" is a precaution that Nest may never echo.
         if (write.clearEco && isEcoKnown) {
             this.#awaitEcoEcho(false);
         }
         this.#forgetSettledWrites();
-        return true;
-    }
-    /** Tell HomeKit that changes did not reach Nest, and show Nest's values again. */
-    #failChanges(changes, reason, status = 'SERVICE_COMMUNICATION_FAILURE') {
-        this.log.warn(`${this.identity.name}: ${reason}`);
-        this.#revertHomeKitValues();
-        for (const change of changes) {
-            change.settle(this.#toHapError(status));
-        }
     }
     /**
-     * `HapStatusError` rather than the Nest error: rethrowing that would put a
-     * stack trace in the Homebridge log through HAP's unhandled-error path, and
-     * Nest's message is already logged without the token in it.
+     * A write is over, and HomeKit has its answer.
+     *
+     * HAP now holds the value of each request that was done. One can decide what
+     * another shows, as a mode does for the target temperature, so all are shown
+     * again. That also clears the error of a request that failed.
      */
-    #toHapError(status) {
-        const { HAPStatus, HapStatusError } = this.platform.api.hap;
-        return new HapStatusError(HAPStatus[status]);
+    #noteAnswered(change, failure) {
+        if (failure && (0, thermostat_write_1.hasSetpoints)(change)) {
+            this.log.warn(`${this.identity.name}: update failed: ${(0, sanitizers_1.sanitizeError)(failure)}`);
+        }
+        this.#refreshSoon();
     }
     update(device) {
         super.update(device);
@@ -351,7 +365,7 @@ class ThermostatAccessory extends base_1.NestAccessory {
     #writeBaseState() {
         this.#forgetSettledWrites();
         const unconfirmed = this.#unconfirmedChange;
-        const state = unconfirmed ? (0, thermostat_write_1.applySentChange)(this.state, unconfirmed.change) : this.state;
+        const state = unconfirmed ? (0, thermostat_write_1.applyChange)(this.state, unconfirmed.change) : this.state;
         return this.#unconfirmedEco ? { ...state, isEcoActive: this.#unconfirmedEco.ecoOn } : state;
     }
     #forgetSettledWrites() {
@@ -378,15 +392,15 @@ class ThermostatAccessory extends base_1.NestAccessory {
     }
     /** Whether Nest reports what a change asked for. */
     #isReported(sent) {
-        return sent !== null && (0, thermostat_write_1.isSentChangeConfirmed)((0, thermostat_write_1.readOutstandingChange)(this.state, sent.change), sent.mode);
+        return sent !== null && (0, thermostat_write_1.isSentChangeConfirmed)((0, thermostat_write_1.readOutstandingChange)(this.state, sent.change), sent.active);
     }
     /**
-     * Push Nest's last known values after a refused or failed write.
+     * Show the current values again once HomeKit has its answer.
      *
-     * HAP records the error status *after* `onSet` throws, so a synchronous
-     * `refresh()` inside the handler could not clear it. Defer one tick.
+     * HAP stores the value, or the error status, *after* `onSet` is over, so a
+     * synchronous `refresh()` could not correct it. Defer one tick.
      */
-    #revertHomeKitValues() {
+    #refreshSoon() {
         setImmediate(() => {
             this.binder.refresh();
         });
@@ -435,27 +449,19 @@ class ThermostatAccessory extends base_1.NestAccessory {
             },
         });
     }
-    /**
-     * Send an Eco write, drawing the same line between refused and failed as
-     * {@link #write}.
-     */
+    /** The same as {@link #write}, with its own log lines. */
     async #writeEco(ecoOn) {
-        let sent;
         try {
-            sent = await this.platform.applyEcoWrite(this.deviceId, ecoOn);
+            await this.change({ ecoOn });
         }
         catch (error) {
-            this.log.warn(`${this.identity.name}: Eco update failed: ${(0, sanitizers_1.sanitizeError)(error)}`);
-            this.#revertHomeKitValues();
-            throw this.#toHapError('SERVICE_COMMUNICATION_FAILURE');
-        }
-        if (!sent) {
-            this.log.warn(`${this.identity.name}: thermostat control is off, Eco change ignored`);
-            this.#revertHomeKitValues();
-            throw this.#toHapError('NOT_ALLOWED_IN_CURRENT_STATE');
+            if (!(error instanceof ControlOffError)) {
+                this.log.warn(`${this.identity.name}: Eco update failed: ${(0, sanitizers_1.sanitizeError)(error)}`);
+            }
+            this.#refreshSoon();
+            throw this.#toHapError(error);
         }
         this.log.info(`${this.identity.name}: Eco ${ecoOn ? 'on' : 'off'}`);
-        this.#awaitEcoEcho(ecoOn);
     }
     #awaitEcoEcho(ecoOn) {
         this.#unconfirmedEco = { ecoOn, sentAtMs: Date.now() };
@@ -488,6 +494,7 @@ class ThermostatAccessory extends base_1.NestAccessory {
         this.#echoTimers.delete(change);
     }
     dispose() {
+        this.#queue.stop();
         for (const change of [...this.#echoTimers.keys()]) {
             this.#stopEchoTimer(change);
         }
