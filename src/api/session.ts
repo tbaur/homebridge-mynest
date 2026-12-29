@@ -88,7 +88,7 @@ async function requestSession(options: OpenSessionOptions): Promise<SessionRespo
  * @throws {AuthenticationError} When Nest rejects the token (HTTP 400 or 401).
  * @throws {SessionShapeError} When the response is accepted but omits a field
  *   the plugin needs, or names a transport host off Nest infrastructure. Either
- *   means Nest changed the contract; signing in again would not help.
+ *   can be one bad answer, or mean that Nest changed the contract.
  */
 export async function openSession(options: OpenSessionOptions): Promise<NestSession> {
   const { log } = options

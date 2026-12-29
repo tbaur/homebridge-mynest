@@ -26,6 +26,7 @@ import {
   SESSION_EXPIRY_MARGIN_MS,
   SESSION_REJECT_GRACE_MS,
   SESSION_RENEWAL_RETRY_MS,
+  SIGN_IN_REFUSED_BASE_MS,
   WRITE_HEAD_START_MS,
   resolveEndpoints,
 } from '../../../src/settings'
@@ -973,7 +974,7 @@ describe('NestTransport loop recovery', () => {
     retryMock.sleep.mockImplementation(() => new Promise<void>((resolve) => setImmediate(resolve)))
   })
 
-  it('stops both loops when a later session open returns a shape it cannot use', async () => {
+  it('keeps both loops when a later session answer is not usable, without opening one on every cycle', async () => {
     // An already-expired token makes every loop call re-open the session.
     const { fetch, counts } = routedFetch({
       session: () => new Response(JSON.stringify(
@@ -982,19 +983,30 @@ describe('NestTransport loop recovery', () => {
           : { userid: '5551234', urls: SESSION_BODY.urls },
       ), { status: 200 }),
     })
-    const { transport, fatals } = createTransport({
+    const clock = shiftableClock()
+    const { transport, fatals, log } = createTransport({
       fetchImpl: fetch,
       auth: createTokenSource({ lifetimeMs: -1_000 }),
     })
 
-    await transport.start()
-    await waitUntil(() => fatals.length > 0)
-    const opensAtFatal = counts.session
-    await waitUntil(() => counts.session > opensAtFatal + 3, 20)
-    transport.stop()
+    try {
+      await transport.start()
+      await waitUntil(() => log.errors.length > 0)
+      const opens = counts.session
+      await waitUntil(() => counts.session > opens, 20)
+      expect(counts.session).toBe(opens)
+      expect(transport.status).toMatchObject({ observeState: 'sign_in_refused', restState: 'sign_in_refused' })
 
-    expect(fatals.map((error) => error.name)).toContain('SessionShapeError')
-    expect(counts.session).toBeLessThanOrEqual(opensAtFatal + 1)
+      clock.advance(SIGN_IN_REFUSED_BASE_MS)
+      await waitUntil(() => counts.session > opens)
+
+      expect(counts.session).toBe(opens + 1)
+      expect(fatals).toEqual([])
+      expect(log.errors).toEqual([expect.stringMatching(/is missing access_token.*The plugin keeps trying/)])
+    } finally {
+      transport.stop()
+      clock.restore()
+    }
   })
 
   it('signs in again before the Nest token expires', async () => {

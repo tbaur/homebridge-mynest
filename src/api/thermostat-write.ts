@@ -54,6 +54,12 @@ export interface ThermostatSetpointWrite {
   readonly clearEco: boolean
 }
 
+/** What a write changes on a thermostat, as the parts of its state that differ. */
+export type SentChange = Partial<Pick<
+  ThermostatState,
+  'mode' | 'lastHvacMode' | 'targetTemperatureLowC' | 'targetTemperatureHighC' | 'isEcoActive'
+>>
+
 /** What HomeKit asked to change. Everything left out stays as it is. */
 export type SetpointPatch = Partial<{
   mode: HvacMode
@@ -172,23 +178,59 @@ export function buildThermostatSetpointWrite(
 /** Tolerance when comparing a Nest echo to the Celsius value that was sent. */
 const SETPOINT_ECHO_TOLERANCE_C = 0.05
 
+/** Everything a write sets, whether or not it changes anything. */
+function readSentValues(write: ThermostatSetpointWrite): SentChange {
+  return {
+    mode: write.mode,
+    lastHvacMode: write.standbyMode,
+    targetTemperatureLowC: write.targetTemperatureHeatC,
+    targetTemperatureHighC: write.targetTemperatureCoolC,
+    ...(write.clearEco ? { isEcoActive: false } : {}),
+  }
+}
+
+/** The parts of a change that a state does not have yet. */
+export function readOutstandingChange(state: ThermostatState, change: SentChange): SentChange {
+  const { heat, cool } = readReportedBounds(state)
+  const { mode, lastHvacMode, targetTemperatureLowC: low, targetTemperatureHighC: high, isEcoActive } = change
+  return {
+    ...(mode === undefined || mode === state.mode ? {} : { mode, lastHvacMode }),
+    ...(low === undefined || isNear(heat, low) ? {} : { targetTemperatureLowC: low }),
+    ...(high === undefined || isNear(cool, high) ? {} : { targetTemperatureHighC: high }),
+    ...(isEcoActive === undefined || isEcoActive === state.isEcoActive ? {} : { isEcoActive }),
+  }
+}
+
+/** Whether Nest reports another mode or bound than it did. */
+export function hasOtherSetpoints(state: ThermostatState, before: ThermostatState): boolean {
+  const { heat, cool } = readReportedBounds(before)
+  const change = { mode: before.mode, targetTemperatureLowC: heat, targetTemperatureHighC: cool }
+  return Object.keys(readOutstandingChange(state, change)).length > 0
+}
+
 /**
- * Nest state as it will be once a sent write lands.
+ * What a write changes on the state that it was built from.
+ *
+ * A write always carries the mode and both bounds. Only the ones that it
+ * changes are the user's. The rest is what Nest had reported, and someone can
+ * change that at the wall before Nest reports the write.
+ */
+export function readSentChange(state: ThermostatState, write: ThermostatSetpointWrite): SentChange {
+  return readOutstandingChange(state, readSentValues(write))
+}
+
+/**
+ * Nest state as it will be once a sent change lands.
  *
  * Nest echoes a write through Observe some time after BatchUpdateState
  * returns. A second HomeKit change in between must build on the first one,
  * or it re-sends the old mode or bound and undoes it.
  */
-export function applySentWrite(state: ThermostatState, write: ThermostatSetpointWrite): ThermostatState {
-  return {
-    ...state,
-    mode: write.mode,
-    lastHvacMode: write.standbyMode,
-    targetTemperatureLowC: write.targetTemperatureHeatC,
-    targetTemperatureHighC: write.targetTemperatureCoolC,
-    targetTemperatureC: write.mode === 'cool' ? write.targetTemperatureCoolC : write.targetTemperatureHeatC,
-    isEcoActive: write.clearEco ? false : state.isEcoActive,
-  }
+export function applySentChange(state: ThermostatState, change: SentChange): ThermostatState {
+  const next = { ...state, ...change }
+  const active = next.mode === 'off' ? resolveStandbyMode(next, undefined) : next.mode
+  const { heat, cool } = readReportedBounds(next)
+  return { ...next, targetTemperatureC: (active === 'cool' ? cool : heat) ?? state.targetTemperatureC }
 }
 
 /**
@@ -199,7 +241,7 @@ export function applySentWrite(state: ThermostatState, write: ThermostatSetpoint
  */
 export function applyChange(state: ThermostatState, patch: SetpointPatch): ThermostatState {
   const write = buildThermostatSetpointWrite('', state, patch)
-  return { ...applySentWrite(state, write), isEcoActive: state.isEcoActive }
+  return { ...applySentChange(state, readSentValues(write)), isEcoActive: state.isEcoActive }
 }
 
 /** Whether a state still has what a change asked for, so that making it again alters nothing. */
@@ -214,23 +256,30 @@ function isNear(reported: number | undefined, sent: number): boolean {
   return reported !== undefined && Math.abs(reported - sent) <= SETPOINT_ECHO_TOLERANCE_C
 }
 
-/** Whether Nest's reported state now shows the mode and bounds a write sent. */
-export function isSentWriteConfirmed(state: ThermostatState, write: ThermostatSetpointWrite): boolean {
-  if (state.mode !== write.mode) {
+/**
+ * Whether Nest has reported everything of a change that its mode runs on.
+ *
+ * Nest does not have to report a bound that the mode does not use.
+ *
+ * @param outstanding The parts that Nest has not reported yet.
+ */
+export function isSentChangeConfirmed(outstanding: SentChange, mode: HvacMode): boolean {
+  if (outstanding.mode !== undefined) {
     return false
   }
-  switch (write.mode) {
+  const isLowReported = outstanding.targetTemperatureLowC === undefined
+  const isHighReported = outstanding.targetTemperatureHighC === undefined
+  switch (mode) {
     case 'off':
       return true
     case 'heat':
-      return isNear(state.targetTemperatureLowC ?? state.targetTemperatureC, write.targetTemperatureHeatC)
+      return isLowReported
     case 'cool':
-      return isNear(state.targetTemperatureHighC ?? state.targetTemperatureC, write.targetTemperatureCoolC)
+      return isHighReported
     case 'range':
-      return isNear(state.targetTemperatureLowC, write.targetTemperatureHeatC)
-        && isNear(state.targetTemperatureHighC, write.targetTemperatureCoolC)
+      return isLowReported && isHighReported
     default: {
-      const exhaustive: never = write.mode
+      const exhaustive: never = mode
       return exhaustive
     }
   }

@@ -19,7 +19,7 @@
  * Google last issued.
  */
 
-import { ApiParseError, AuthenticationError, createApiError } from '../errors'
+import { ApiParseError, AuthenticationError, SignInRefusedError, createApiError } from '../errors'
 import {
   GOOGLE_SIGN_IN_TIMEOUT_MS,
   GOOGLE_USER_AGENT,
@@ -173,6 +173,7 @@ export class GoogleAuth implements TokenSource {
    *
    * @throws {AuthenticationError} When Google rejects the cookies or Nest
    *   rejects the Google token. Signing in again would be refused too.
+   * @throws {SignInRefusedError} When Google answers HTTP 403, which can pass.
    * @throws {ApiParseError} When an answer carries neither a token nor a
    *   refusal. Signing in again can work.
    */
@@ -205,8 +206,11 @@ export class GoogleAuth implements TokenSource {
       signal,
     })
 
-    if (response.status === 400 || response.status === 401 || response.status === 403) {
+    if (response.status === 400 || response.status === 401) {
       throw new AuthenticationError(undefined, { status: response.status })
+    }
+    if (response.status === 403) {
+      throw new SignInRefusedError()
     }
     if (response.status >= 400) {
       throw createApiError(response.status, `${sanitizeUrl(url)} returned HTTP ${response.status}`)

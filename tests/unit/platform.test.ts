@@ -28,6 +28,7 @@ import {
   ForbiddenError,
   NetworkError,
   SessionShapeError,
+  SignInRefusedError,
 } from '../../src/errors'
 import {
   OBSERVE_SNAPSHOT_ABANDON_MS,
@@ -1068,12 +1069,16 @@ describe('MyNestPlatform', () => {
     expect(listed.value).toBe(api.hap.Characteristic.SmokeDetected.SMOKE_DETECTED)
   })
 
-  it('does not tell the operator to paste a token when the session shape changed', async () => {
-    pendingStartFailures.push(new SessionShapeError(['userid']))
+  it.each([
+    ['Google refused the sign-in for now', () => new SignInRefusedError()],
+    ['a session answer was not usable', () => new SessionShapeError(['userid'])],
+  ])('starts later when %s', async (_label, makeError) => {
+    pendingStartFailures.push(makeError())
     await launch()
+    await jest.advanceTimersByTimeAsync(60_000)
 
-    expect(log.errors.join('\n')).toMatch(/session format/)
-    expect(log.errors.join('\n')).not.toMatch(/sign-in was rejected/)
+    expect(log.infos.join('\n')).toContain('Connected to Nest')
+    expect(log.errors).toEqual([])
   })
 
   it('keeps cached accessories when configuration is unusable', async () => {
@@ -1276,6 +1281,8 @@ describe('MyNestPlatform', () => {
 
     it.each([
       ['HTTP 403', () => new ForbiddenError('HTTP 403')],
+      ['HTTP 403 from Google', () => new SignInRefusedError()],
+      ['a session answer that is not usable', () => new SessionShapeError(['userid'])],
       ['HTTP 499', () => new ApiResponseError(499, 'HTTP 499')],
       ['a network error', () => new NetworkError('Could not reach Nest')],
     ])('pages alarm-feed-stale when startup keeps failing with %s', async (_label, makeError) => {

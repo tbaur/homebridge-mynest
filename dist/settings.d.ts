@@ -268,6 +268,13 @@ export declare const SESSION_EXPIRY_MARGIN_MS: number;
  */
 export declare const SESSION_RENEWAL_RETRY_MS: number;
 /**
+ * First wait after a refused sign-in that can pass. It doubles with every
+ * refusal in a row, up to {@link SIGN_IN_REFUSED_MAX_MS}.
+ */
+export declare const SIGN_IN_REFUSED_BASE_MS = 60000;
+/** Longest wait between two sign-ins while they are refused. */
+export declare const SIGN_IN_REFUSED_MAX_MS: number;
+/**
  * Lifetime requested for each Nest token, and assumed when the response does
  * not state one.
  */

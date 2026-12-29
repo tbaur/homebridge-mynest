@@ -77,7 +77,7 @@ The Cookies keep working until the account signs out or Google ends the session,
 
 It then stops updating and keeps every accessory in HomeKit, so rooms and automations survive. Copy both values again, update the config, and restart Homebridge.
 
-A network outage or a Google or Nest error does not stop the plugin. It retries with backoff on its own.
+A network outage or a Google or Nest error does not stop the plugin. It retries with backoff on its own. The same goes when Google refuses the sign-in for now (HTTP 403): the plugin logs that once and keeps trying, at most an hour apart. If it lasts, copy both values again.
 
 ## Revoking access
 

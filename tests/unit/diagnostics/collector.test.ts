@@ -152,6 +152,15 @@ describe('DiagnosticsCollector', () => {
     )
   })
 
+  it('says that the sign-in is refused, not that Observe is down', () => {
+    const m = makeReaders()
+    const collector = new DiagnosticsCollector({ pluginVersion: '0.1.0', config: baseConfig() })
+    m.observeState.value = 'sign_in_refused'
+    m.restState.value = 'sign_in_refused'
+
+    expect(collector.rollup(m.readers).reasons).toEqual(['signInRefused'])
+  })
+
   it('marks observeDown only when Observe stays connecting past the grace window', () => {
     const m = makeReaders()
     const collector = new DiagnosticsCollector({ pluginVersion: '0.1.0', config: baseConfig() })

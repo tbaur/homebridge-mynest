@@ -15,14 +15,17 @@
 import type { CharacteristicValue, Perms, PlatformAccessory, Service } from 'homebridge'
 import {
   applyChange,
-  applySentWrite,
+  applySentChange,
+  hasOtherSetpoints,
   clampSetpoint,
   formatThermostatUpdateLog,
   isChangeIncluded,
-  isSentWriteConfirmed,
+  isSentChangeConfirmed,
   isSetpointReported,
+  readOutstandingChange,
+  readSentChange,
+  type SentChange,
   type SetpointPatch,
-  type ThermostatSetpointWrite,
 } from '../api/thermostat-write'
 import {
   MAX_REPORTED_TEMPERATURE_C,
@@ -76,6 +79,23 @@ interface PendingChange {
   isTaken: boolean
 }
 
+/** What Nest accepted but has not reported through Observe yet. */
+interface UnconfirmedChange {
+  /** What the user changed, with every write since Nest last confirmed one. */
+  readonly change: SentChange
+  /** The mode of the last write, which decides the bounds that Nest reports. */
+  readonly mode: HvacMode
+  readonly sentAtMs: number
+  /**
+   * What Nest reported when this took over from another unconfirmed change.
+   *
+   * A mode that is switched and switched straight back matches this already,
+   * while the reports of both writes are still to come. A match proves nothing
+   * until Nest has reported something else. `null` once it has.
+   */
+  readonly stale: ThermostatState | null
+}
+
 /** A write that is on its way. */
 interface SentChanges {
   readonly changes: readonly PendingChange[]
@@ -94,8 +114,7 @@ export class ThermostatAccessory extends NestAccessory<ThermostatState> {
   #queuedChanges: PendingChange[] = []
   /** The newest write that is on its way. */
   #sending: SentChanges | null = null
-  /** Last write Nest accepted but has not echoed through Observe yet. */
-  #unconfirmedWrite: { readonly write: ThermostatSetpointWrite, readonly sentAtMs: number } | null = null
+  #unconfirmedChange: UnconfirmedChange | null = null
   /** Last Eco position Nest accepted but has not echoed through Observe yet. */
   #unconfirmedEco: { readonly ecoOn: boolean, readonly sentAtMs: number } | null = null
   /**
@@ -378,13 +397,36 @@ export class ThermostatAccessory extends NestAccessory<ThermostatState> {
   async #sendWrite(readBase: () => ThermostatState, patch: SetpointPatch, request: number): Promise<boolean> {
     // With Eco unknown, "Eco off" is a precaution that Nest may never echo.
     const isEcoKnown = readBase().isEcoActive !== undefined
-    const write = await this.platform.applyThermostatWrite(this.deviceId, readBase, patch, request)
+    let reported = this.state
+    let base = readBase()
+    const write = await this.platform.applyThermostatWrite(this.deviceId, () => {
+      reported = this.state
+      base = readBase()
+      return base
+    }, patch, request)
     if (!write) {
       return false
     }
     this.log.info(`${this.identity.name}: ${formatThermostatUpdateLog(write)}`)
-    this.#unconfirmedWrite = { write, sentAtMs: Date.now() }
-    this.#startEchoTimer('change', () => { this.#unconfirmedWrite = null })
+    // Everything that differs is the user's: from what Nest reported, with what
+    // is unconfirmed now, and from the state that this write was built on. Nest
+    // can take or report an older change while this one is on its way.
+    const older = this.#unconfirmedChange
+    this.#unconfirmedChange = {
+      change: {
+        ...older?.change,
+        ...readSentChange(applySentChange(reported, older?.change ?? {}), write),
+        ...readSentChange(base, write),
+      },
+      mode: write.mode,
+      sentAtMs: Date.now(),
+      stale: older ? older.stale ?? this.state : null,
+    }
+    this.#startEchoTimer('change', () => {
+      const isReported = this.#isReported(this.#unconfirmedChange)
+      this.#unconfirmedChange = null
+      return isReported
+    })
     if (write.clearEco && isEcoKnown) {
       this.#awaitEcoEcho(false)
     }
@@ -423,27 +465,34 @@ export class ThermostatAccessory extends NestAccessory<ThermostatState> {
   }
 
   /**
-   * Nest state with the last accepted, not yet echoed writes applied.
+   * Nest state with what was accepted, but not reported yet, applied.
+   *
+   * Only what the user changed. A write carries the mode along with a
+   * temperature, and someone can switch the thermostat off at the wall before
+   * Nest reports that temperature.
    *
    * HomeKit is shown this too. Nest can echo an earlier write after a later
    * one was accepted, and showing that echo bounces the Home app slider.
    */
   #writeBaseState(): ThermostatState {
     this.#forgetSettledWrites()
-    const unconfirmed = this.#unconfirmedWrite
-    const state = unconfirmed ? applySentWrite(this.state, unconfirmed.write) : this.state
+    const unconfirmed = this.#unconfirmedChange
+    const state = unconfirmed ? applySentChange(this.state, unconfirmed.change) : this.state
     return this.#unconfirmedEco ? { ...state, isEcoActive: this.#unconfirmedEco.ecoOn } : state
   }
 
   #forgetSettledWrites(): void {
     const isExpired = (sentAtMs: number): boolean => Date.now() - sentAtMs > THERMOSTAT_WRITE_ECHO_MAX_MS
 
-    const write = this.#unconfirmedWrite
-    if (write && isSentWriteConfirmed(this.state, write.write)) {
-      this.#unconfirmedWrite = null
+    const sent = this.#unconfirmedChange
+    if (sent?.stale && hasOtherSetpoints(this.state, sent.stale)) {
+      this.#unconfirmedChange = { ...sent, stale: null }
+    }
+    if (sent && this.#unconfirmedChange?.stale === null && this.#isReported(sent)) {
+      this.#unconfirmedChange = null
       this.#stopEchoTimer('change')
-    } else if (write && isExpired(write.sentAtMs)) {
-      this.#unconfirmedWrite = null
+    } else if (sent && isExpired(sent.sentAtMs)) {
+      this.#unconfirmedChange = null
     }
 
     const eco = this.#unconfirmedEco
@@ -453,6 +502,11 @@ export class ThermostatAccessory extends NestAccessory<ThermostatState> {
     } else if (eco && isExpired(eco.sentAtMs)) {
       this.#unconfirmedEco = null
     }
+  }
+
+  /** Whether Nest reports what a change asked for. */
+  #isReported(sent: UnconfirmedChange | null): boolean {
+    return sent !== null && isSentChangeConfirmed(readOutstandingChange(this.state, sent.change), sent.mode)
   }
 
   /**
@@ -554,19 +608,27 @@ export class ThermostatAccessory extends NestAccessory<ThermostatState> {
 
   #awaitEcoEcho(ecoOn: boolean): void {
     this.#unconfirmedEco = { ecoOn, sentAtMs: Date.now() }
-    this.#startEchoTimer('Eco change', () => { this.#unconfirmedEco = null })
+    this.#startEchoTimer('Eco change', () => {
+      this.#unconfirmedEco = null
+      return false
+    })
     this.#forgetSettledWrites()
   }
 
-  /** Take back what HomeKit shows if Nest has not echoed the change in time. */
-  #startEchoTimer(change: string, forget: () => void): void {
+  /**
+   * Take back what HomeKit shows if Nest has not echoed the change in time.
+   *
+   * @param forget Drops the change. Returns whether Nest reports it after all.
+   */
+  #startEchoTimer(change: string, forget: () => boolean): void {
     this.#stopEchoTimer(change)
     const timer = setTimeout(() => {
       this.#echoTimers.delete(change)
-      forget()
-      this.log.warn(
-        `${this.identity.name}: ${change} not confirmed in ${THERMOSTAT_WRITE_ECHO_MAX_MS / 1000}s, showing Nest state`,
-      )
+      if (!forget()) {
+        this.log.warn(
+          `${this.identity.name}: ${change} not confirmed in ${THERMOSTAT_WRITE_ECHO_MAX_MS / 1000}s, showing Nest state`,
+        )
+      }
       this.binder.refresh()
     }, THERMOSTAT_WRITE_ECHO_MAX_MS)
     // Homebridge owns the process lifetime; this must not hold Node open.

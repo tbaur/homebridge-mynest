@@ -49,6 +49,7 @@ import {
   WriteReplacedError,
   isCircuitBreakerFailure,
   isFatalTransportError,
+  isTemporaryRefusal,
 } from '../errors'
 import type { BucketMap, NestSession } from '../types/nest'
 import type { TraitUpdate } from './protobuf'
@@ -71,6 +72,7 @@ import {
 } from './circuit-breaker'
 import { AlarmFeedClock, type RestRefresh } from './alarm-feed'
 import { ObserveFeedClock } from './observe-feed'
+import { SignInRefusals } from './sign-in-refusals'
 import type { Logger } from '../utils/logger'
 import { OBSERVE_DEVICE_PREFIX } from '../state/classify'
 import { computeBackoffMs, sleep, withRetry } from '../utils/retry'
@@ -138,6 +140,8 @@ export interface NestTransportOptions {
   statusHeartbeatMs?: number
   observeSilenceCheckMs?: number
   forbiddenReprobeMs?: number
+  /** Shared by every transport that the platform makes. Defaults to a fresh one. */
+  signInRefusals?: SignInRefusals
   /** Injected REST subscribe breaker (tests); defaults to a fresh instance. */
   restCircuitBreaker?: CircuitBreaker
   /** Injected `app_launch` breaker (tests); defaults to a fresh instance. */
@@ -167,8 +171,8 @@ export interface TransportStatus {
   readonly observeFrames: number
   readonly restCycles: number
   readonly knownObjects: number
-  readonly observeState: 'connected' | 'connecting' | 'stopped' | 'forbidden_dead'
-  readonly restState: 'running' | 'stopped' | 'forbidden_dead'
+  readonly observeState: 'connected' | 'connecting' | 'stopped' | 'forbidden_dead' | 'sign_in_refused'
+  readonly restState: 'running' | 'stopped' | 'forbidden_dead' | 'sign_in_refused'
   readonly lastObserveFrameAgeSec: number | null
   /**
    * Seconds since the last REST refresh. An unanswered subscribe idle counts.
@@ -249,6 +253,7 @@ export class NestTransport {
   /** Refusals of a sign-in itself, which are final rather than a reason to renew. */
   readonly #signInFailures = new WeakSet<AuthenticationError>()
   readonly #requestSessions = new WeakMap<object, NestSession>()
+  readonly #refusals: SignInRefusals
   #isStopped = false
   /** Consecutive failures per transport, for log escalation. */
   #observeFailureStreak = 0
@@ -298,6 +303,7 @@ export class NestTransport {
 
   constructor(options: NestTransportOptions) {
     this.#options = options
+    this.#refusals = options.signInRefusals ?? new SignInRefusals()
     this.#restBreaker = options.restCircuitBreaker ?? new CircuitBreaker()
     this.#appLaunchBreaker = options.appLaunchCircuitBreaker ?? new CircuitBreaker()
     this.#observeBreaker = options.observeCircuitBreaker ?? new CircuitBreaker()
@@ -482,7 +488,7 @@ export class NestTransport {
     if (this.#observeSessionOpen && this.#observeFrames > 0) {
       return 'connected'
     }
-    return 'connecting'
+    return this.#isSignInRefused() ? 'sign_in_refused' : 'connecting'
   }
 
   #restState(): TransportStatus['restState'] {
@@ -492,7 +498,12 @@ export class NestTransport {
     if (this.#isStopped || !this.#restLoopRunning) {
       return 'stopped'
     }
-    return 'running'
+    return this.#isSignInRefused() ? 'sign_in_refused' : 'running'
+  }
+
+  /** Whether both loops are waiting for a sign-in that is refused for now. */
+  #isSignInRefused(): boolean {
+    return this.#refusals.last !== null && this.#unexpiredSession() === null
   }
 
   /**
@@ -503,9 +514,10 @@ export class NestTransport {
    * pushed as an update rather than being waited for. Blocking on it would
    * delay every REST-visible device behind the slower transport.
    *
-   * @throws {AuthenticationError} When the sign-in is rejected.
-   * @throws {SessionShapeError} When the session is one this plugin cannot use.
-   *   Nothing can proceed without a session, so both are surfaced rather than retried.
+   * @throws {AuthenticationError} When the sign-in is rejected. Nothing can
+   *   proceed without a session, so this is surfaced rather than retried.
+   * @throws {SignInRefusedError | SessionShapeError} When it is refused in a way
+   *   that can pass.
    */
   async start(): Promise<void> {
     this.#session = await this.#openSession()
@@ -725,6 +737,10 @@ export class NestTransport {
           },
         },
       )
+      if (this.#refusals.last) {
+        this.#refusals.clear()
+        this.#options.log.info('Sign-in works again')
+      }
       this.#options.metrics?.sessionLogin?.()
       this.#options.metrics?.apiRequest?.(Date.now() - startedAt, true)
       return session
@@ -732,6 +748,10 @@ export class NestTransport {
       this.#options.metrics?.apiRequest?.(Date.now() - startedAt, false)
       if (error instanceof AuthenticationError) {
         this.#signInFailures.add(error)
+      }
+      if (isTemporaryRefusal(error)) {
+        const isNew = this.#refusals.note(error, Date.now())
+        this.#options.log[isNew ? 'error' : 'debug'](`${error.message} The plugin keeps trying, at most an hour apart.`)
       }
       throw error
     }
@@ -756,6 +776,14 @@ export class NestTransport {
     if (this.#session && !this.#isSessionStale(this.#session)) {
       return this.#session
     }
+    const current = this.#unexpiredSession()
+    const refusal = this.#refusals.last
+    if (refusal && Date.now() < refusal.retryAt) {
+      if (current === null) {
+        throw refusal.error
+      }
+      return current
+    }
 
     this.#sessionRefresh ??= (async () => {
       this.#options.log.debug('Refreshing the Nest session')
@@ -764,19 +792,20 @@ export class NestTransport {
         this.#session = session
         return session
       } catch (error) {
-        const current = this.#unexpiredSession()
-        if (current === null || this.#isStopped || isFatalTransportError(error)) {
+        const usable = this.#unexpiredSession()
+        if (usable === null || this.#isStopped || isFatalTransportError(error)) {
           throw error
         }
-        this.#nextRenewalAt = Date.now() + SESSION_RENEWAL_RETRY_MS
-        this.#options.log.warn(`Could not renew the Nest session, using the current one: ${sanitizeError(error)}`)
-        return current
+        if (!isTemporaryRefusal(error)) {
+          this.#nextRenewalAt = Date.now() + SESSION_RENEWAL_RETRY_MS
+          this.#options.log.warn(`Could not renew the Nest session, using the current one: ${sanitizeError(error)}`)
+        }
+        return usable
       } finally {
         this.#sessionRefresh = null
       }
     })()
 
-    const current = this.#unexpiredSession()
     if (current === null) {
       return this.#sessionRefresh
     }
@@ -1286,7 +1315,7 @@ export class NestTransport {
    *
    * HTTP 403 counters are per-transport. A 403 does not mean the token is
    * revoked, on one transport or on both. Each transport probes again after
-   * its cooldown. HTTP 401 and a session this plugin cannot use are the stop.
+   * its cooldown. HTTP 401 is the stop.
    *
    * @returns `false` when the loop must stop, having already reported why.
    */
@@ -1313,6 +1342,11 @@ export class NestTransport {
     // Nest HTTP failure — the transport simply waits out the breaker.
     if (error instanceof CircuitBreakerError) {
       this.#options.log.debug(`${context}: ${sanitizeError(error)}`)
+      return true
+    }
+
+    // Already logged, once, where it was noted.
+    if (isTemporaryRefusal(error)) {
       return true
     }
 
@@ -1430,6 +1464,12 @@ export class NestTransport {
     // Honour the breaker's cooldown so loops do not spin while open.
     if (error instanceof CircuitBreakerError) {
       await sleep(error.retryAfterMs || RECONNECT_BASE_MS, this.#abort.signal)
+      return !this.#isStopped
+    }
+
+    const refusal = this.#refusals.last
+    if (refusal && isTemporaryRefusal(error)) {
+      await sleep(Math.max(refusal.retryAt - Date.now(), RECONNECT_BASE_MS), this.#abort.signal)
       return !this.#isStopped
     }
 

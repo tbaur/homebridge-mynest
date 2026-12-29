@@ -20,6 +20,7 @@ import {
   ApiResponseError,
   AuthenticationError,
   NetworkError,
+  SignInRefusedError,
   isFatalTransportError,
 } from '../../../src/errors'
 import { NEST_ISSUE_JWT_URL, NEST_TOKEN_LIFETIME_SEC } from '../../../src/settings'
@@ -155,7 +156,18 @@ describe('GoogleAuth', () => {
     expect(isFatalTransportError(error)).toBe(false)
   })
 
-  it.each([400, 401, 403])('treats HTTP %i from issueToken as a rejected sign-in', async (status) => {
+  it('takes HTTP 403 from issueToken for a refusal that can pass', async () => {
+    const { fetch, calls } = signInFetch([{ status: 403, body: {} }])
+
+    const error = await createAuth(fetch).auth.mintToken().catch((caught: unknown) => caught)
+
+    expect(error).toBeInstanceOf(SignInRefusedError)
+    expect(isFatalTransportError(error)).toBe(false)
+    expect((error as Error).message).toContain('docs/AUTH.md')
+    expect(calls).toHaveLength(1)
+  })
+
+  it.each([400, 401])('treats HTTP %i from issueToken as a rejected sign-in', async (status) => {
     const { fetch } = signInFetch([{ status, body: {} }])
 
     const error = await createAuth(fetch).auth.mintToken().catch((caught: unknown) => caught)
@@ -232,7 +244,7 @@ describe('GoogleAuth', () => {
     const store = memoryStore()
     const { auth } = createAuth(fetch, store)
 
-    await expect(auth.mintToken()).rejects.toBeInstanceOf(AuthenticationError)
+    await expect(auth.mintToken()).rejects.toBeInstanceOf(SignInRefusedError)
     await auth.mintToken()
 
     expect(store.saved).toHaveLength(0)

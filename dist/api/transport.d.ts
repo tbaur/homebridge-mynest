@@ -20,6 +20,7 @@ import { type Http2Connect } from './observe';
 import type { FetchLike } from './http';
 import { type ThermostatSetpointWrite } from './thermostat-write';
 import { CircuitBreaker, type CircuitBreakerStatus } from './circuit-breaker';
+import { SignInRefusals } from './sign-in-refusals';
 import type { Logger } from '../utils/logger';
 export interface NestTransportOptions {
     /** Produces the Nest token behind each session. */
@@ -83,6 +84,8 @@ export interface NestTransportOptions {
     statusHeartbeatMs?: number;
     observeSilenceCheckMs?: number;
     forbiddenReprobeMs?: number;
+    /** Shared by every transport that the platform makes. Defaults to a fresh one. */
+    signInRefusals?: SignInRefusals;
     /** Injected REST subscribe breaker (tests); defaults to a fresh instance. */
     restCircuitBreaker?: CircuitBreaker;
     /** Injected `app_launch` breaker (tests); defaults to a fresh instance. */
@@ -109,8 +112,8 @@ export interface TransportStatus {
     readonly observeFrames: number;
     readonly restCycles: number;
     readonly knownObjects: number;
-    readonly observeState: 'connected' | 'connecting' | 'stopped' | 'forbidden_dead';
-    readonly restState: 'running' | 'stopped' | 'forbidden_dead';
+    readonly observeState: 'connected' | 'connecting' | 'stopped' | 'forbidden_dead' | 'sign_in_refused';
+    readonly restState: 'running' | 'stopped' | 'forbidden_dead' | 'sign_in_refused';
     readonly lastObserveFrameAgeSec: number | null;
     /**
      * Seconds since the last REST refresh. An unanswered subscribe idle counts.
@@ -160,9 +163,10 @@ export declare class NestTransport {
      * pushed as an update rather than being waited for. Blocking on it would
      * delay every REST-visible device behind the slower transport.
      *
-     * @throws {AuthenticationError} When the sign-in is rejected.
-     * @throws {SessionShapeError} When the session is one this plugin cannot use.
-     *   Nothing can proceed without a session, so both are surfaced rather than retried.
+     * @throws {AuthenticationError} When the sign-in is rejected. Nothing can
+     *   proceed without a session, so this is surfaced rather than retried.
+     * @throws {SignInRefusedError | SessionShapeError} When it is refused in a way
+     *   that can pass.
      */
     start(): Promise<void>;
     /**

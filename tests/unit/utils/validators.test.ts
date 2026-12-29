@@ -97,12 +97,11 @@ describe('validateConfig', () => {
     expect(config.diagnosticsInterval).toBe(86_400)
   })
 
-  it('rejects a diagnostics interval above 24 hours', () => {
-    expect(() => validateConfig(base({ diagnosticsInterval: 86_401 }))).toThrow(/86400/)
-  })
+  it.each(['60', true, Number.NaN, -1, 86_401])('leaves diagnostics off, and starts, with an interval of %p', (value) => {
+    const { config, warnings } = validateConfig(base({ diagnosticsInterval: value }))
 
-  it('rejects a negative diagnostics interval', () => {
-    expect(() => validateConfig(base({ diagnosticsInterval: -1 }))).toThrow(/Diagnostics Interval/)
+    expect(config.diagnosticsInterval).toBe(0)
+    expect(warnings).toEqual(['Diagnostics Interval must be a number of seconds from 0 to 86400; using 0'])
   })
 
   it('keeps the values the user set', () => {

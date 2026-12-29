@@ -118,6 +118,7 @@ class GoogleAuth {
      *
      * @throws {AuthenticationError} When Google rejects the cookies or Nest
      *   rejects the Google token. Signing in again would be refused too.
+     * @throws {SignInRefusedError} When Google answers HTTP 403, which can pass.
      * @throws {ApiParseError} When an answer carries neither a token nor a
      *   refusal. Signing in again can work.
      */
@@ -145,8 +146,11 @@ class GoogleAuth {
             fetchImpl: this.#options.fetchImpl,
             signal,
         });
-        if (response.status === 400 || response.status === 401 || response.status === 403) {
+        if (response.status === 400 || response.status === 401) {
             throw new errors_1.AuthenticationError(undefined, { status: response.status });
+        }
+        if (response.status === 403) {
+            throw new errors_1.SignInRefusedError();
         }
         if (response.status >= 400) {
             throw (0, errors_1.createApiError)(response.status, `${(0, sanitizers_1.sanitizeUrl)(url)} returned HTTP ${response.status}`);

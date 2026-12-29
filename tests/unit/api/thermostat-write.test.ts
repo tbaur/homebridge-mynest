@@ -10,7 +10,7 @@
 import {
   ECO_MODE_STATE_TYPE_URL,
   TARGET_TEMPERATURE_SETTINGS_TYPE_URL,
-  applySentWrite,
+  applySentChange,
   buildThermostatSetpointWrite,
   clampSetpoint,
   encodeEcoModeBatchUpdate,
@@ -18,7 +18,10 @@ import {
   applyChange,
   formatThermostatUpdateLog,
   isChangeIncluded,
-  isSentWriteConfirmed,
+  isSentChangeConfirmed,
+  readOutstandingChange,
+  readSentChange,
+  type ThermostatSetpointWrite,
   isSetpointReported,
 } from '../../../src/api/thermostat-write'
 import { MAX_SETPOINT_C, MIN_SETPOINT_C } from '../../../src/settings'
@@ -223,60 +226,60 @@ describe('buildThermostatSetpointWrite', () => {
   })
 })
 
-describe('applySentWrite', () => {
-  const sent = {
+describe('what a sent write changes', () => {
+  const write = (values: Partial<ThermostatSetpointWrite>): ThermostatSetpointWrite => ({
     resourceId: 'DEVICE_ABC',
-    mode: 'cool' as const,
-    targetTemperatureHeatC: 20,
-    targetTemperatureCoolC: 24,
-    standbyMode: 'cool' as const,
-    clearEco: true,
-  }
-
-  it('shows the sent mode and bounds over the reported state', () => {
-    expect(applySentWrite({ ...baseState, isEcoActive: true }, sent)).toMatchObject({
-      mode: 'cool',
-      lastHvacMode: 'cool',
-      targetTemperatureLowC: 20,
-      targetTemperatureHighC: 24,
-      targetTemperatureC: 24,
-      isEcoActive: false,
-    })
-  })
-
-  it('keeps Eco and uses the heat bound for a heat write that does not clear Eco', () => {
-    const write = { ...sent, mode: 'heat' as const, standbyMode: 'heat' as const, clearEco: false }
-
-    expect(applySentWrite({ ...baseState, isEcoActive: true }, write)).toMatchObject({
-      targetTemperatureC: 20,
-      isEcoActive: true,
-    })
-  })
-})
-
-describe('isSentWriteConfirmed', () => {
-  const write = (mode: ThermostatState['mode'] & string, heat = 20, cool = 24) => ({
-    resourceId: 'DEVICE_ABC',
-    mode,
-    targetTemperatureHeatC: heat,
-    targetTemperatureCoolC: cool,
-    standbyMode: 'heat' as const,
+    mode: 'heat',
+    targetTemperatureHeatC: 21,
+    targetTemperatureCoolC: 26,
+    standbyMode: 'heat',
     clearEco: false,
+    ...values,
+  })
+  const state = { ...baseState, mode: 'heat' as const, targetTemperatureLowC: 21, targetTemperatureHighC: 26 }
+
+  it('is only what differs from the state that it was built from', () => {
+    expect(readSentChange(state, write({ targetTemperatureHeatC: 22 }))).toEqual({ targetTemperatureLowC: 22 })
+    expect(readSentChange(state, write({ mode: 'off' }))).toEqual({ mode: 'off', lastHvacMode: 'heat' })
+    expect(readSentChange({ ...state, isEcoActive: true }, write({ clearEco: true }))).toEqual({ isEcoActive: false })
+    expect(readSentChange(state, write({}))).toEqual({})
+  })
+
+  it('leaves a mode alone that was changed at the wall', () => {
+    const change = readSentChange(state, write({ targetTemperatureHeatC: 22 }))
+
+    expect(applySentChange({ ...state, mode: 'off' }, change)).toMatchObject({
+      mode: 'off', targetTemperatureC: 22, targetTemperatureLowC: 22, targetTemperatureHighC: 26,
+    })
+  })
+
+  it('shows the setpoint of the new mode, or of the mode that an Off goes back to', () => {
+    const cool = write({ mode: 'cool', standbyMode: 'cool', targetTemperatureCoolC: 24 })
+    const cooling = applySentChange(state, readSentChange(state, cool))
+    const off = write({ ...cool, mode: 'off' })
+
+    expect(cooling).toMatchObject({ mode: 'cool', targetTemperatureC: 24 })
+    expect(applySentChange(cooling, readSentChange(cooling, off))).toMatchObject({ mode: 'off', targetTemperatureC: 24 })
   })
 
   it.each([
-    ['another mode', { ...baseState, mode: 'cool' as const }, write('heat'), false],
-    ['off', { ...baseState, mode: 'off' as const }, write('off'), true],
-    ['the heat bound', { ...baseState, targetTemperatureLowC: 20.04 }, write('heat'), true],
-    ['a different heat bound', { ...baseState, targetTemperatureLowC: 20.5 }, write('heat'), false],
-    ['the single heat target', { mode: 'heat' as const, targetTemperatureC: 20 }, write('heat'), true],
-    ['the cool bound', { ...baseState, mode: 'cool' as const, targetTemperatureHighC: 24 }, write('cool'), true],
-    ['the single cool target', { mode: 'cool' as const, targetTemperatureC: 24 }, write('cool'), true],
-    ['both range bounds', { ...baseState, mode: 'range' as const, targetTemperatureLowC: 20, targetTemperatureHighC: 24 }, write('range'), true],
-    ['one range bound', { ...baseState, mode: 'range' as const, targetTemperatureLowC: 20 }, write('range'), false],
-    ['no reported bound', { mode: 'range' as const }, write('range'), false],
-  ])('matches %s', (_label, state: ThermostatState, sentWrite, isConfirmed) => {
-    expect(isSentWriteConfirmed(state, sentWrite)).toBe(isConfirmed)
+    ['another mode', { mode: 'cool' }, write({}), false],
+    ['off', { mode: 'off', targetTemperatureLowC: 18 }, write({ mode: 'off' }), true],
+    ['the heat bound, but not the unused one', { targetTemperatureLowC: 20.96, targetTemperatureHighC: undefined }, write({}), true],
+    ['a different heat bound', { targetTemperatureLowC: 21.5 }, write({}), false],
+    ['the single heat target', { targetTemperatureC: 21, targetTemperatureLowC: undefined }, write({}), true],
+    ['the cool bound', { mode: 'cool' }, write({ mode: 'cool' }), true],
+    ['the single cool target', { mode: 'cool', targetTemperatureC: 26, targetTemperatureHighC: undefined }, write({ mode: 'cool' }), true],
+    ['both range bounds', { mode: 'range' }, write({ mode: 'range' }), true],
+    ['one range bound', { mode: 'range', targetTemperatureHighC: 25 }, write({ mode: 'range' }), false],
+  ] as const)('is confirmed or not once Nest reports %s', (_label, reported, sent, isConfirmed) => {
+    const outstanding = readOutstandingChange({ ...state, ...reported }, {
+      mode: sent.mode,
+      targetTemperatureLowC: sent.targetTemperatureHeatC,
+      targetTemperatureHighC: sent.targetTemperatureCoolC,
+    })
+
+    expect(isSentChangeConfirmed(outstanding, sent.mode)).toBe(isConfirmed)
   })
 })
 

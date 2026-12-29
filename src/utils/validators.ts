@@ -130,30 +130,22 @@ function parseCookies(value: unknown): string {
 /**
  * Parse the diagnostics heartbeat interval.
  *
- * `0` (or omitted) disables emission. Sub-floor positive values are raised to
- * the minimum rather than rejected, matching sibling plugins.
+ * `0` (or omitted) disables emission, and so does a value that cannot be used.
+ * Sub-floor positive values are raised to the minimum rather than rejected.
  */
 function parseDiagnosticsInterval(value: unknown, warnings: string[]): number {
   if (value === undefined || value === null) {
     return 0
   }
 
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new ConfigurationError('Diagnostics Interval must be a number of seconds')
+  // A log setting must not stop the plugin that carries the smoke alarms.
+  if (typeof value !== 'number' || !(value >= 0 && value <= MAX_DIAGNOSTICS_INTERVAL_SEC)) {
+    warnings.push(`Diagnostics Interval must be a number of seconds from 0 to ${MAX_DIAGNOSTICS_INTERVAL_SEC}; using 0`)
+    return 0
   }
 
   if (value === 0) {
     return 0
-  }
-
-  if (value < 0) {
-    throw new ConfigurationError('Diagnostics Interval cannot be negative')
-  }
-
-  if (value > MAX_DIAGNOSTICS_INTERVAL_SEC) {
-    throw new ConfigurationError(
-      `Diagnostics Interval cannot exceed ${MAX_DIAGNOSTICS_INTERVAL_SEC} seconds`,
-    )
   }
 
   if (value < MIN_DIAGNOSTICS_INTERVAL_SEC) {

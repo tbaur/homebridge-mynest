@@ -21,6 +21,7 @@ import {
   NEST_TOKEN_LIFETIME_SEC,
   PLATFORM_NAME,
   SESSION_EXPIRY_MARGIN_MS,
+  THERMOSTAT_WRITE_ECHO_MAX_MS,
 } from '../../src/settings'
 import { loadSchemas } from '../../src/api/protobuf'
 import { MyNestPlatform } from '../../src/platform'
@@ -41,6 +42,11 @@ const HOUR_MS = 60 * 60_000
 /** Past the reconnect delay, the snapshot settling and the update window. */
 const SETTLED_MS = 10_000
 
+const SESSION = {
+  access_token: 'session-token',
+  userid: '5551234',
+  urls: { transport_url: 'https://czfe123.transport.home.nest.com' },
+}
 const SENSOR = {
   object_key: 'kryptonite.SENSOR01',
   object_revision: 1,
@@ -85,8 +91,12 @@ describe('an outage, as HomeKit sees it', () => {
   let buckets: unknown[]
   /** Every thermostat write Nest was sent, oldest first, with how to accept it. */
   let writes: Array<{ sent: string, accept: () => void }>
-  let isGoogleDown: boolean
+  /** The HTTP status Google answers a sign-in with. */
+  let googleStatus: number
   let isGoogleSilent: boolean
+  let signIns: number
+  /** What Nest answers `/session` with. */
+  let session: Record<string, unknown>
   let isWriteHeld: boolean
 
   const json = (body: unknown): Response => new Response(JSON.stringify(body), { status: 200 })
@@ -99,24 +109,23 @@ describe('an outage, as HomeKit sees it', () => {
     writes = []
     longPolls = 0
     buckets = [SENSOR, PROTECT]
-    isGoogleDown = false
+    googleStatus = 200
     isGoogleSilent = false
+    signIns = 0
+    session = SESSION
     isWriteHeld = false
     jest.spyOn(http2, 'connect').mockImplementation(observe.connect as never)
     jest.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input)
       if (url.startsWith('https://accounts.google.com/') && !isGoogleSilent) {
-        return isGoogleDown ? new Response('', { status: 503 }) : json({ access_token: 'google-token' })
+        signIns++
+        return googleStatus === 200 ? json({ access_token: 'google-token' }) : new Response('', { status: googleStatus })
       }
       if (url.includes('issue_jwt')) {
         return json({ jwt: 'nest-token' })
       }
       if (url.includes('/session')) {
-        return json({
-          access_token: 'session-token',
-          userid: '5551234',
-          urls: { transport_url: 'https://czfe123.transport.home.nest.com' },
-        })
+        return json(session)
       }
       if (url.includes('app_launch')) {
         return json({ updated_buckets: buckets })
@@ -345,6 +354,52 @@ describe('an outage, as HomeKit sees it', () => {
     expect(writes.map((write) => write.sent)).toEqual(['eco OFF, OFF 20', 'HEAT 20'])
   })
 
+  describe.each([
+    ['Google answers HTTP 403', /^Google refused the sign-in for now \(HTTP 403\)/, () => { googleStatus = 403 }],
+    ['a session answer has no user ID', /^The Nest session response is missing userid/, () => { session = { ...SESSION, userid: undefined } }],
+  ])('while %s', (_label, problem, refuse) => {
+    const allow = (): void => {
+      googleStatus = 200
+      session = SESSION
+    }
+
+    it('keeps trying at startup, less and less often, and starts once it works', async () => {
+      refuse()
+      await launch()
+      await jest.advanceTimersByTimeAsync(3 * HOUR_MS)
+
+      expect(log.errors).toEqual([expect.stringMatching(problem)])
+      expect(log.errors[0]).toMatch(/The plugin keeps trying, at most an hour apart/)
+      expect(log.warns.filter((line) => line.includes('retrying in'))).toEqual([])
+      expect(signIns).toBeGreaterThan(5)
+      expect(signIns).toBeLessThan(15)
+
+      allow()
+      await jest.advanceTimersByTimeAsync(HOUR_MS)
+      expect(log.infos).toContain('Connected to Nest')
+    })
+
+    it('uses its session to the end, then shows No Response, and comes back by itself', async () => {
+      await launch()
+      await deliver(thermostat('THERM01'))
+      refuse()
+      await jest.advanceTimersByTimeAsync(NEST_TOKEN_LIFETIME_SEC * 1_000 - 2 * SETTLED_MS)
+      await deliver(thermostat('THERM01'))
+      await expect(temperature('THERM01').handleGetRequest()).resolves.toBe(19.5)
+
+      await loseObserve(3 * HOUR_MS)
+      await expect(temperature('THERM01').handleGetRequest()).rejects.toBe(NO_RESPONSE)
+      expect(log.errors).toEqual([expect.stringMatching(problem)])
+
+      allow()
+      await jest.advanceTimersByTimeAsync(HOUR_MS)
+      expect(log.infos).toContain('Sign-in works again')
+      await restoreObserve()
+      await deliver(thermostat('THERM01'))
+      await expect(temperature('THERM01').handleGetRequest()).resolves.toBe(19.5)
+    })
+  })
+
   it('keeps the alarm long poll open while a sign-in renewal hangs', async () => {
     await launch()
     isGoogleSilent = true
@@ -429,6 +484,94 @@ describe('an outage, as HomeKit sees it', () => {
       expect(sent()).toEqual(['HEAT 22', 'OFF 23', 'OFF 23'])
     })
 
+    it('shows Off, and keeps it, when Nest took a change just before somebody switched it off', async () => {
+      const change = await request(target('THERM01'), 22)
+      await acceptLast()
+      expect(change.outcome).toBe('done')
+      // Nest reports the Off before it has reported the temperature.
+      await deliver(switchedOff('THERM01'))
+      await expect(mode('THERM01').handleGetRequest()).resolves.toBe(0)
+      await expect(target('THERM01').handleGetRequest()).resolves.toBe(22)
+
+      await request(target('THERM01'), 23)
+      await acceptLast()
+
+      expect(sent()).toEqual(['HEAT 22', 'OFF 23'])
+      expect(mode('THERM01').value).toBe(0)
+    })
+
+    it('keeps a mode that was switched and switched straight back, whatever Nest reports late', async () => {
+      const { OFF, HEAT } = api.hap.Characteristic.TargetHeatingCoolingState
+      await request(mode('THERM01'), OFF)
+      await acceptLast()
+      await request(mode('THERM01'), HEAT)
+      await acceptLast()
+      // The report of the first change, a moment after the second one was taken.
+      await deliver(switchedOff('THERM01'))
+      await expect(mode('THERM01').handleGetRequest()).resolves.toBe(HEAT)
+
+      await request(target('THERM01'), 22)
+      await acceptLast()
+      expect(sent()).toEqual(['OFF 21', 'HEAT 21', 'HEAT 22'])
+
+      // Once Nest has reported the last change, a later Off is somebody else's.
+      await deliver(thermostat('THERM01').map((trait) => trait.key === 'target_temperature_settings'
+        ? { ...trait, value: { ...trait.value, settings: { hvacMode: 'HEAT', targetTemperatureHeat: { value: 22 } } } }
+        : trait))
+      await deliver(switchedOff('THERM01'))
+      await expect(mode('THERM01').handleGetRequest()).resolves.toBe(OFF)
+    })
+
+    it('keeps the newer mode when it waited for the older one', async () => {
+      const { OFF, HEAT } = api.hap.Characteristic.TargetHeatingCoolingState
+      await request(mode('THERM01'), OFF)
+      await request(mode('THERM01'), HEAT)
+      await acceptLast()
+      await acceptLast()
+      await request(target('THERM01'), 22)
+
+      expect(sent()).toEqual(['OFF 21', 'HEAT 21', 'HEAT 22'])
+      await expect(mode('THERM01').handleGetRequest()).resolves.toBe(HEAT)
+    })
+
+    it('keeps the newer mode when Nest reports the older one while it is on its way', async () => {
+      const { OFF, HEAT } = api.hap.Characteristic.TargetHeatingCoolingState
+      await request(mode('THERM01'), OFF)
+      await acceptLast()
+      await request(mode('THERM01'), HEAT)
+      const connection = await observe.session()
+      connection.push(buildFrame(switchedOff('THERM01')))
+      await jest.advanceTimersByTimeAsync(1_000)
+      await acceptLast()
+
+      await expect(mode('THERM01').handleGetRequest()).resolves.toBe(HEAT)
+      await request(target('THERM01'), 22)
+      expect(sent()).toEqual(['OFF 21', 'HEAT 21', 'HEAT 22'])
+    })
+
+    it('does not warn when Nest reports only the last of two changes that cancel out', async () => {
+      const { OFF, HEAT } = api.hap.Characteristic.TargetHeatingCoolingState
+      await request(mode('THERM01'), OFF)
+      await acceptLast()
+      await request(mode('THERM01'), HEAT)
+      await acceptLast()
+      await jest.advanceTimersByTimeAsync(THERMOSTAT_WRITE_ECHO_MAX_MS + SETTLED_MS)
+
+      expect(log.warns.filter((line) => line.includes('not confirmed'))).toEqual([])
+      await expect(mode('THERM01').handleGetRequest()).resolves.toBe(HEAT)
+    })
+
+    it('keeps a mode that Nest took until Nest reports it, also after another change', async () => {
+      await deliver(switchedOff('THERM01'))
+      await request(mode('THERM01'), api.hap.Characteristic.TargetHeatingCoolingState.HEAT)
+      await acceptLast()
+      await request(target('THERM01'), 22)
+      await acceptLast()
+      await request(target('THERM01'), 23)
+
+      expect(sent()).toEqual(['HEAT 21', 'HEAT 22', 'HEAT 23'])
+    })
+
     it('does not switch it on again with the retry of a change either', async () => {
       await request(target('THERM01'), 22)
       await deliver(switchedOff('THERM01'))
@@ -459,7 +602,7 @@ describe('an outage, as HomeKit sees it', () => {
   it('still sends a change while Google cannot renew a token that works', async () => {
     await launch({ allowThermostatControl: true })
     await deliver(thermostat('THERM01'))
-    isGoogleDown = true
+    googleStatus = 503
     await jest.advanceTimersByTimeAsync(NEST_TOKEN_LIFETIME_SEC * 1_000 - SESSION_EXPIRY_MARGIN_MS)
     await deliver(thermostat('THERM01'))
 

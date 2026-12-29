@@ -38,6 +38,8 @@ export interface ThermostatSetpointWrite {
      */
     readonly clearEco: boolean;
 }
+/** What a write changes on a thermostat, as the parts of its state that differ. */
+export type SentChange = Partial<Pick<ThermostatState, 'mode' | 'lastHvacMode' | 'targetTemperatureLowC' | 'targetTemperatureHighC' | 'isEcoActive'>>;
 /** What HomeKit asked to change. Everything left out stays as it is. */
 export type SetpointPatch = Partial<{
     mode: HvacMode;
@@ -59,14 +61,26 @@ export declare function isSetpointReported(state: ThermostatState, mode: Exclude
  * the Home app shows their requested number either way.
  */
 export declare function buildThermostatSetpointWrite(resourceId: string, state: ThermostatState, patch: SetpointPatch): ThermostatSetpointWrite;
+/** The parts of a change that a state does not have yet. */
+export declare function readOutstandingChange(state: ThermostatState, change: SentChange): SentChange;
+/** Whether Nest reports another mode or bound than it did. */
+export declare function hasOtherSetpoints(state: ThermostatState, before: ThermostatState): boolean;
 /**
- * Nest state as it will be once a sent write lands.
+ * What a write changes on the state that it was built from.
+ *
+ * A write always carries the mode and both bounds. Only the ones that it
+ * changes are the user's. The rest is what Nest had reported, and someone can
+ * change that at the wall before Nest reports the write.
+ */
+export declare function readSentChange(state: ThermostatState, write: ThermostatSetpointWrite): SentChange;
+/**
+ * Nest state as it will be once a sent change lands.
  *
  * Nest echoes a write through Observe some time after BatchUpdateState
  * returns. A second HomeKit change in between must build on the first one,
  * or it re-sends the old mode or bound and undoes it.
  */
-export declare function applySentWrite(state: ThermostatState, write: ThermostatSetpointWrite): ThermostatState;
+export declare function applySentChange(state: ThermostatState, change: SentChange): ThermostatState;
 /**
  * State as it will be once a HomeKit change lands.
  *
@@ -76,8 +90,14 @@ export declare function applySentWrite(state: ThermostatState, write: Thermostat
 export declare function applyChange(state: ThermostatState, patch: SetpointPatch): ThermostatState;
 /** Whether a state still has what a change asked for, so that making it again alters nothing. */
 export declare function isChangeIncluded(state: ThermostatState, patch: SetpointPatch): boolean;
-/** Whether Nest's reported state now shows the mode and bounds a write sent. */
-export declare function isSentWriteConfirmed(state: ThermostatState, write: ThermostatSetpointWrite): boolean;
+/**
+ * Whether Nest has reported everything of a change that its mode runs on.
+ *
+ * Nest does not have to report a bound that the mode does not use.
+ *
+ * @param outstanding The parts that Nest has not reported yet.
+ */
+export declare function isSentChangeConfirmed(outstanding: SentChange, mode: HvacMode): boolean;
 /**
  * Homebridge info line for a successful HomeKit-driven Nest write.
  *

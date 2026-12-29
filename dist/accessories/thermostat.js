@@ -51,8 +51,7 @@ class ThermostatAccessory extends base_1.NestAccessory {
     #queuedChanges = [];
     /** The newest write that is on its way. */
     #sending = null;
-    /** Last write Nest accepted but has not echoed through Observe yet. */
-    #unconfirmedWrite = null;
+    #unconfirmedChange = null;
     /** Last Eco position Nest accepted but has not echoed through Observe yet. */
     #unconfirmedEco = null;
     /**
@@ -280,13 +279,36 @@ class ThermostatAccessory extends base_1.NestAccessory {
     async #sendWrite(readBase, patch, request) {
         // With Eco unknown, "Eco off" is a precaution that Nest may never echo.
         const isEcoKnown = readBase().isEcoActive !== undefined;
-        const write = await this.platform.applyThermostatWrite(this.deviceId, readBase, patch, request);
+        let reported = this.state;
+        let base = readBase();
+        const write = await this.platform.applyThermostatWrite(this.deviceId, () => {
+            reported = this.state;
+            base = readBase();
+            return base;
+        }, patch, request);
         if (!write) {
             return false;
         }
         this.log.info(`${this.identity.name}: ${(0, thermostat_write_1.formatThermostatUpdateLog)(write)}`);
-        this.#unconfirmedWrite = { write, sentAtMs: Date.now() };
-        this.#startEchoTimer('change', () => { this.#unconfirmedWrite = null; });
+        // Everything that differs is the user's: from what Nest reported, with what
+        // is unconfirmed now, and from the state that this write was built on. Nest
+        // can take or report an older change while this one is on its way.
+        const older = this.#unconfirmedChange;
+        this.#unconfirmedChange = {
+            change: {
+                ...older?.change,
+                ...(0, thermostat_write_1.readSentChange)((0, thermostat_write_1.applySentChange)(reported, older?.change ?? {}), write),
+                ...(0, thermostat_write_1.readSentChange)(base, write),
+            },
+            mode: write.mode,
+            sentAtMs: Date.now(),
+            stale: older ? older.stale ?? this.state : null,
+        };
+        this.#startEchoTimer('change', () => {
+            const isReported = this.#isReported(this.#unconfirmedChange);
+            this.#unconfirmedChange = null;
+            return isReported;
+        });
         if (write.clearEco && isEcoKnown) {
             this.#awaitEcoEcho(false);
         }
@@ -317,26 +339,33 @@ class ThermostatAccessory extends base_1.NestAccessory {
         this.#forgetSettledWrites();
     }
     /**
-     * Nest state with the last accepted, not yet echoed writes applied.
+     * Nest state with what was accepted, but not reported yet, applied.
+     *
+     * Only what the user changed. A write carries the mode along with a
+     * temperature, and someone can switch the thermostat off at the wall before
+     * Nest reports that temperature.
      *
      * HomeKit is shown this too. Nest can echo an earlier write after a later
      * one was accepted, and showing that echo bounces the Home app slider.
      */
     #writeBaseState() {
         this.#forgetSettledWrites();
-        const unconfirmed = this.#unconfirmedWrite;
-        const state = unconfirmed ? (0, thermostat_write_1.applySentWrite)(this.state, unconfirmed.write) : this.state;
+        const unconfirmed = this.#unconfirmedChange;
+        const state = unconfirmed ? (0, thermostat_write_1.applySentChange)(this.state, unconfirmed.change) : this.state;
         return this.#unconfirmedEco ? { ...state, isEcoActive: this.#unconfirmedEco.ecoOn } : state;
     }
     #forgetSettledWrites() {
         const isExpired = (sentAtMs) => Date.now() - sentAtMs > settings_1.THERMOSTAT_WRITE_ECHO_MAX_MS;
-        const write = this.#unconfirmedWrite;
-        if (write && (0, thermostat_write_1.isSentWriteConfirmed)(this.state, write.write)) {
-            this.#unconfirmedWrite = null;
+        const sent = this.#unconfirmedChange;
+        if (sent?.stale && (0, thermostat_write_1.hasOtherSetpoints)(this.state, sent.stale)) {
+            this.#unconfirmedChange = { ...sent, stale: null };
+        }
+        if (sent && this.#unconfirmedChange?.stale === null && this.#isReported(sent)) {
+            this.#unconfirmedChange = null;
             this.#stopEchoTimer('change');
         }
-        else if (write && isExpired(write.sentAtMs)) {
-            this.#unconfirmedWrite = null;
+        else if (sent && isExpired(sent.sentAtMs)) {
+            this.#unconfirmedChange = null;
         }
         const eco = this.#unconfirmedEco;
         if (eco && eco.ecoOn === this.state.isEcoActive) {
@@ -346,6 +375,10 @@ class ThermostatAccessory extends base_1.NestAccessory {
         else if (eco && isExpired(eco.sentAtMs)) {
             this.#unconfirmedEco = null;
         }
+    }
+    /** Whether Nest reports what a change asked for. */
+    #isReported(sent) {
+        return sent !== null && (0, thermostat_write_1.isSentChangeConfirmed)((0, thermostat_write_1.readOutstandingChange)(this.state, sent.change), sent.mode);
     }
     /**
      * Push Nest's last known values after a refused or failed write.
@@ -426,16 +459,24 @@ class ThermostatAccessory extends base_1.NestAccessory {
     }
     #awaitEcoEcho(ecoOn) {
         this.#unconfirmedEco = { ecoOn, sentAtMs: Date.now() };
-        this.#startEchoTimer('Eco change', () => { this.#unconfirmedEco = null; });
+        this.#startEchoTimer('Eco change', () => {
+            this.#unconfirmedEco = null;
+            return false;
+        });
         this.#forgetSettledWrites();
     }
-    /** Take back what HomeKit shows if Nest has not echoed the change in time. */
+    /**
+     * Take back what HomeKit shows if Nest has not echoed the change in time.
+     *
+     * @param forget Drops the change. Returns whether Nest reports it after all.
+     */
     #startEchoTimer(change, forget) {
         this.#stopEchoTimer(change);
         const timer = setTimeout(() => {
             this.#echoTimers.delete(change);
-            forget();
-            this.log.warn(`${this.identity.name}: ${change} not confirmed in ${settings_1.THERMOSTAT_WRITE_ECHO_MAX_MS / 1000}s, showing Nest state`);
+            if (!forget()) {
+                this.log.warn(`${this.identity.name}: ${change} not confirmed in ${settings_1.THERMOSTAT_WRITE_ECHO_MAX_MS / 1000}s, showing Nest state`);
+            }
             this.binder.refresh();
         }, settings_1.THERMOSTAT_WRITE_ECHO_MAX_MS);
         // Homebridge owns the process lifetime; this must not hold Node open.

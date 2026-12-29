@@ -83,10 +83,11 @@ export declare class DiagnosticsCollector {
     /**
      * Classify current health from live readers.
      *
-     * Degraded when Nest auth is fatal, either transport has given up on 403s,
-     * a circuit breaker is open or probing, Observe has gone silent past the
-     * grace window, or the recent API error rate is high. Observe-only Protects
-     * missing REST smoke are expected and are not a degradation reason.
+     * Degraded when Nest auth is fatal or refused for now, either transport has
+     * given up on 403s, a circuit breaker is open or probing, Observe has gone
+     * silent past the grace window, or the recent API error rate is high.
+     * Observe-only Protects missing REST smoke are expected and are not a
+     * degradation reason.
      */
     rollup(readers: DiagnosticsReaders): HealthRollup;
     /**

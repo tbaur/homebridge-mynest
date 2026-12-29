@@ -48,7 +48,6 @@ import {
   ConfigurationError,
   NestError,
   NetworkError,
-  SessionShapeError,
   TimeoutError,
   WriteReplacedError,
   isFatalTransportError,
@@ -56,6 +55,7 @@ import {
 import { NestTransport } from './api/transport'
 import { FileCookieStore } from './api/cookie-store'
 import { GoogleAuth } from './api/google-auth'
+import { SignInRefusals } from './api/sign-in-refusals'
 import type { TraitUpdate } from './api/protobuf'
 import { NestSignals, PAGERDUTY_STARTUP_LOG, type StopReason } from './nest-signals'
 import { PagerDutySignals } from './pagerduty-signals'
@@ -149,9 +149,6 @@ function formatDelay(ms: number): string {
 }
 
 function stopReasonFor(error: Error): StopReason {
-  if (error instanceof SessionShapeError) {
-    return 'session'
-  }
   return error instanceof ConfigurationError ? 'config' : 'sign-in'
 }
 
@@ -282,6 +279,7 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
   #fatalReminderTimer: NodeJS.Timeout | null = null
   #startRetryTimer: NodeJS.Timeout | null = null
   #startRetryAttempt = 0
+  readonly #signInRefusals = new SignInRefusals()
   #lastDiagnosticsHealth: 'healthy' | 'degraded' | null = null
   /** One-shot startup line after the first HomeKit inventory sync. */
   #hasLoggedPlatformReady = false
@@ -432,6 +430,7 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
       onObserveSessionStart: () => this.#beginObserveSnapshot(),
       onFatal: (error) => this.#handleFatal(error),
       onCircuitOpen: () => diagnostics?.breakerTrip(),
+      signInRefusals: this.#signInRefusals,
       onRestAlarmFeedChange: () => {
         // Force every Protect to re-evaluate smoke/CO from feed availability.
         this.#bucketsChanged = true
@@ -490,7 +489,8 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
    * Retry `#start` with backoff after a transient startup failure.
    *
    * `didFinishLaunching` fires once, so without this a single blip at boot left
-   * the plugin permanently idle.
+   * the plugin permanently idle. A refused sign-in sets its own wait, and the
+   * transport has already logged it.
    */
   #scheduleStartRetry(reason: string): void {
     if (this.#isShuttingDown || this.#hasFatal || this.#startRetryTimer) {
@@ -500,9 +500,12 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
     this.#transport?.stop()
     this.#transport = null
 
-    this.#startRetryAttempt++
-    const delayMs = computeBackoffMs(this.#startRetryAttempt)
-    this.#log.warn(`Could not connect to Nest (${reason}), retrying in ${formatDelay(delayMs)}`)
+    const refusedForMs = (this.#signInRefusals.last?.retryAt ?? 0) - Date.now()
+    const isRefused = refusedForMs > 0
+    const delayMs = isRefused ? refusedForMs : computeBackoffMs(++this.#startRetryAttempt)
+    this.#log[isRefused ? 'debug' : 'warn'](
+      `Could not connect to Nest (${reason}), retrying in ${formatDelay(delayMs)}`,
+    )
 
     this.#startRetryTimer = setTimeout(() => {
       this.#startRetryTimer = null
@@ -577,7 +580,6 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
       return
     }
     this.#hasFatal = true
-    const isSessionShape = error instanceof SessionShapeError
     const message = error instanceof AuthenticationError
       ? error.operatorMessage ?? signInRejectedMessage(error.httpStatus)
       : error.message
@@ -608,11 +610,8 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
     // transport heartbeat and the diagnostics timer, so without this the plugin
     // emits nothing ever again while HomeKit keeps serving frozen readings, and
     // the single error line above scrolls out of the log within hours.
-    const reminder = isSessionShape
-      ? 'Still stopped: unsupported Nest session format. Readings are frozen.'
-      : `Still stopped: ${message}`
     this.#fatalReminderTimer = setInterval(() => {
-      this.#log.error(reminder)
+      this.#log.error(`Still stopped: ${message}`)
     }, FATAL_REMINDER_MS)
     this.#fatalReminderTimer.unref?.()
   }

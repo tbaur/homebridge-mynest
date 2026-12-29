@@ -129,7 +129,7 @@ Architecture and the Homebridge 2 update path: [DEVELOPMENT.md](../DEVELOPMENT.m
 
 ## Diagnostics
 
-Set `diagnosticsInterval` to `30`–`86400` to log periodic health heartbeats and boot/shutdown snapshots. The heartbeat where health flips from healthy to degraded is a warning; later degraded heartbeats stay at info until it recovers. `0` (default) leaves diagnostics off.
+Set `diagnosticsInterval` to `30`–`86400` to log periodic health heartbeats and boot/shutdown snapshots. The heartbeat where health flips from healthy to degraded is a warning; later degraded heartbeats stay at info until it recovers. `0` (default) leaves diagnostics off, and so does a value that is not a number in that range. The log then has a warning.
 
 `structuredLogs` adds a JSON line next to each human summary. Reports cover REST and Observe transport gauges, breaker state, device inventory, and API latency.
 
@@ -150,13 +150,13 @@ Each condition below then opens a PagerDuty alert while it is present, and resol
 | `smoke` | critical | Any Protect reports a smoke warning or emergency |
 | `co` | critical | Any Protect reports a carbon monoxide warning or emergency |
 | `alarm-feed-stale` | error | The Protect alarm feed has been unavailable for 5 minutes, whatever the cause, so HomeKit may not show a smoke or CO alarm |
-| `auth-failed` | error | The plugin stopped because Google rejected the sign-in or Nest rejected a fresh session (HTTP 400 or 401), the sign-in settings in the config are missing or invalid, or Nest changed its session format |
+| `auth-failed` | error | The plugin stopped because Google rejected the sign-in, Nest rejected a fresh session (HTTP 400 or 401), or the sign-in settings in the config are missing or invalid |
 
-Each signal covers the whole house. The summary does not name the Protect, so check the Nest app for which one is alarming. While the alarm feed is stale, `smoke` and `co` keep their last value. They do not clear until fresh readings arrive. While `auth-failed` is active, `alarm-feed-stale` stays off, so a stopped plugin sends one page. Any other failure, such as HTTP 403 from Nest, an unfamiliar error code or a network outage, keeps retrying and pages `alarm-feed-stale` if it lasts 5 minutes. Each signal is written once its state is known, so a restart does not resolve a page that is still needed. homebridge-pagerduty lists the plugin after its first write, which comes within 5 minutes of startup even if Nest never answers.
+Each signal covers the whole house. The summary does not name the Protect, so check the Nest app for which one is alarming. While the alarm feed is stale, `smoke` and `co` keep their last value. They do not clear until fresh readings arrive. While `auth-failed` is active, `alarm-feed-stale` stays off, so a stopped plugin sends one page. Any other failure, such as HTTP 403 from Google or Nest, a session answer from Nest that the plugin cannot use, an unfamiliar error code or a network outage, keeps retrying and pages `alarm-feed-stale` if it lasts 5 minutes. Each signal is written once its state is known, so a restart does not resolve a page that is still needed. homebridge-pagerduty lists the plugin after its first write, which comes within 5 minutes of startup even if Nest never answers.
 
 ## Troubleshooting
 
-1. **Google sign-in was rejected.** The account signed out, its password changed, Google ended the session, or a value was copied incompletely. Copy both values again ([AUTH.md](AUTH.md)). If the log says Nest would not issue a token, the account is not an admin of the home; make it an admin in the Google Home app and restart.
+1. **Google sign-in was rejected.** The account signed out, its password changed, Google ended the session, or a value was copied incompletely. Copy both values again ([AUTH.md](AUTH.md)). If the log says Nest would not issue a token, the account is not an admin of the home; make it an admin in the Google Home app and restart. If the log says `Google refused the sign-in for now`, or that Nest's session answer is missing something, the plugin has not stopped. It keeps trying, at most an hour apart, and logs `Sign-in works again` when that is over.
 2. **Thermostat missing.** Modern thermostats are Observe-only on some accounts. With default logging the plugin warns within about a minute if Observe produced no frames, and again every five minutes if a connected stream goes quiet. Set `debug: true` for stream detail. From a git checkout you can also run `npm run verify` against the live account. See [DEVELOPMENT.md](../DEVELOPMENT.md).
 3. **Thermostat in Settings but no room tile.** Remove and re-add the **MyNest** child bridge in the Home app (or whatever you set as **Name**), then assign rooms again. Same-UUID republish does not clear Apple Home's stuck presentation.
 4. **Eco / setpoint changes fail or snap back.** Enable **Allow thermostat control**. With control off, the Home app still offers the controls (required for tiles), but the plugin refuses the change. With control on, a log line that says the change was not confirmed means Nest accepted it and did not apply it.

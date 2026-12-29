@@ -21,6 +21,7 @@ Two layers, meeting at the platform. Above it, accessories speak HomeKit. Below 
 | `src/api/thermostat-write.ts` / `batch-update.ts` | Encode + POST Nest BatchUpdateState (setpoints and Eco Mode) |
 | `src/api/transport.ts` | Independent REST + Observe run loops (+ thermostat / Eco writes) |
 | `src/api/alarm-feed.ts` | Pure rule for whether the REST Protect alarm feed is live (refresh and answer clocks) |
+| `src/api/sign-in-refusals.ts` | How long to wait after a refused sign-in that can pass (Google's HTTP 403, a session answer that is not usable) |
 | `src/api/observe-feed.ts` | Pure rule for whether what Observe said about a device is still current, kept per device |
 | `src/api/circuit-breaker.ts` | Per-endpoint failure budget that parks a dead endpoint instead of hammering it |
 | `src/api/http.ts` | Shared fetch plumbing: client deadlines, bounded bodies, error classification |
