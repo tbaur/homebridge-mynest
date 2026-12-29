@@ -213,7 +213,9 @@ export function readProtectState(options: {
     isAlarmFeedStale: isAlarmFeedStale || undefined,
     isBatteryLow: readBatteryLow(state, resourceId, topaz),
     batteryVolts: toVolts(readNumber(topaz, 'battery_level')),
-    isOnline: readOnline(state, resourceId),
+    // Observe only, so an outage of that feed leaves it unknown. The last word
+    // before the outage must not hide what REST still reports.
+    isOnline: isFeedCurrent?.observe === false ? undefined : readOnline(state, resourceId),
     isLinePowered,
     ...resolveOccupancy({ topaz, isLinePowered, restAlarmFeedAvailable }),
     temperatureC,

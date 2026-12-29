@@ -15,8 +15,11 @@ import {
   clampSetpoint,
   encodeEcoModeBatchUpdate,
   encodeTargetTemperatureBatchUpdate,
+  applyChange,
   formatThermostatUpdateLog,
+  isChangeIncluded,
   isSentWriteConfirmed,
+  isSetpointReported,
 } from '../../../src/api/thermostat-write'
 import { MAX_SETPOINT_C, MIN_SETPOINT_C } from '../../../src/settings'
 import { loadSchemas } from '../../../src/api/protobuf'
@@ -30,6 +33,7 @@ const baseState: ThermostatState = {
   targetTemperatureHighC: 26,
   canHeat: true,
   canCool: false,
+  isEcoActive: false,
 }
 
 describe('buildThermostatSetpointWrite', () => {
@@ -103,6 +107,16 @@ describe('buildThermostatSetpointWrite', () => {
     const write = buildThermostatSetpointWrite(
       'DEVICE_ABC',
       { ...baseState, isEcoActive: true },
+      { targetTemperatureC: 22 },
+    )
+    expect(write.clearEco).toBe(true)
+  })
+
+  it('clears Eco when Nest has not said whether it is active', () => {
+    // In Eco, Nest ignores the setpoint that this write carries.
+    const write = buildThermostatSetpointWrite(
+      'DEVICE_ABC',
+      { ...baseState, isEcoActive: undefined },
       { targetTemperatureC: 22 },
     )
     expect(write.clearEco).toBe(true)
@@ -409,6 +423,37 @@ describe('encodeTargetTemperatureBatchUpdate', () => {
     expect(ecoObj.ecoEnabled).toBe('OFF')
 
     expect(decoded.set?.[1]?.object?.key).toBe('target_temperature_settings')
+  })
+})
+
+describe('isChangeIncluded', () => {
+  const range: ThermostatState = {
+    ...baseState, mode: 'range', canCool: true, targetTemperatureLowC: 18.3, targetTemperatureHighC: 25.6,
+  }
+
+  it.each([
+    ['a mode, after a new setpoint', baseState, { mode: 'heat' }, { targetTemperatureC: 23 }, true],
+    ['a setpoint, after Off', baseState, { targetTemperatureC: 23 }, { mode: 'off' }, true],
+    ['a mode, after Off', baseState, { mode: 'heat' }, { mode: 'off' }, false],
+    ['a setpoint, after another one', baseState, { targetTemperatureC: 23 }, { targetTemperatureC: 24 }, false],
+    ['a bound, after the other one', range, { targetTemperatureLowC: 20 }, { targetTemperatureHighC: 27 }, true],
+    ['a bound, after a move of the whole range', range, { targetTemperatureLowC: 20 }, { targetTemperatureC: 26 }, false],
+    ['a move of the whole range, after Off', range, { targetTemperatureC: 22.2 }, { mode: 'off' }, true],
+  ] as const)('judges %s', (_label, state, older, newer, expected) => {
+    expect(isChangeIncluded(applyChange(applyChange(state, older), newer), older)).toBe(expected)
+  })
+})
+
+describe('isSetpointReported', () => {
+  it('asks only for the setpoints that the mode runs on', () => {
+    const heatOnly: ThermostatState = { mode: 'off', targetTemperatureC: 21, targetTemperatureLowC: 21 }
+    expect(isSetpointReported(heatOnly, 'heat')).toBe(true)
+    expect(isSetpointReported(heatOnly, 'cool')).toBe(false)
+    expect(isSetpointReported(heatOnly, 'range')).toBe(false)
+
+    expect(isSetpointReported({ mode: 'cool', targetTemperatureC: 24 }, 'cool')).toBe(true)
+    expect(isSetpointReported({ mode: 'cool', targetTemperatureC: 24 }, 'heat')).toBe(false)
+    expect(isSetpointReported(baseState, 'range')).toBe(true)
   })
 })
 

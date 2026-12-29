@@ -46,7 +46,6 @@ jest.mock('../../src/api/transport', () => {
           lastObserveFrameAgeSec: 1,
           lastRestSuccessAgeSec: 1,
           isRestAlarmFeedAvailable: true,
-          isObserveDataCurrent: true,
           isRestDataCurrent: true,
   isDecodeDegraded: false,
           circuitBreaker: {
@@ -81,6 +80,10 @@ jest.mock('../../src/api/transport', () => {
 
     stop(): void {
       harness.stop()
+    }
+
+    isObserveCurrent(): boolean {
+      return true
     }
   }
 

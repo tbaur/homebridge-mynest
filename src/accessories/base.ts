@@ -123,7 +123,7 @@ export abstract class NestAccessory<TState> {
 
   /** Whether Nest still reports this device and the feed behind a reading is up. */
   protected isReadingCurrent(source: ReadingSource = 'observe'): boolean {
-    return !this.isUnreported && this.platform.isFeedLive(source)
+    return !this.isUnreported && this.platform.isFeedLive(source, this.deviceId)
   }
 
   /**

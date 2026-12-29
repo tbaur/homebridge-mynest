@@ -21,6 +21,7 @@ import type {
   DeviceSources,
   FeedCurrency,
   NestDevice,
+  ReadingSource,
 } from '../types/device'
 import type {
   BucketMap,
@@ -69,10 +70,10 @@ export interface BuildInventoryOptions {
    */
   restAlarmFeedAvailable?: boolean
   /**
-   * Which feeds' other readings are current. A device both feeds report is then
-   * read from the current one. Defaults to both.
+   * Whether a feed's other readings of a device are current. A device both
+   * feeds report is then read from the current one. Defaults to both.
    */
-  isFeedCurrent?: FeedCurrency
+  isFeedLive?: (source: ReadingSource, deviceId: string) => boolean
 }
 
 /**
@@ -87,12 +88,16 @@ export function buildInventory(options: BuildInventoryOptions): DeviceInventory 
     buckets,
     ignoredDeviceIds,
     restAlarmFeedAvailable = true,
-    isFeedCurrent = { observe: true, rest: true },
+    isFeedLive = () => true,
   } = options
+  const readCurrency = (deviceId: string): FeedCurrency => ({
+    observe: isFeedLive('observe', deviceId),
+    rest: isFeedLive('rest', deviceId),
+  })
 
   const kinds = collectDeviceKinds(observe, buckets)
   const roomNames = mergeRoomNames(collectObserveRoomNames(observe), readRestRoomNames(buckets))
-  const comfortTemperatures = readComfortTemperatures(observe, buckets, kinds, isFeedCurrent)
+  const comfortTemperatures = readComfortTemperatures(observe, buckets, kinds, readCurrency)
 
   const thermostats = new Map<string, Extract<NestDevice, { identity: { kind: 'thermostat' } }>>()
   const protects = new Map<string, Extract<NestDevice, { identity: { kind: 'protect' } }>>()
@@ -105,7 +110,7 @@ export function buildInventory(options: BuildInventoryOptions): DeviceInventory 
       deviceId,
       roomNames,
       restAlarmFeedAvailable,
-      isFeedCurrent,
+      isFeedCurrent: readCurrency(deviceId),
     }
     let device: NestDevice
 
@@ -154,6 +159,7 @@ interface BuildContext {
   deviceId: string
   roomNames: RoomNames
   restAlarmFeedAvailable: boolean
+  /** Which feeds' readings of this device are current. */
   isFeedCurrent: FeedCurrency
 }
 
@@ -219,12 +225,15 @@ function mergeRoomNames(observe: RoomNames, rest: RoomNames): RoomNames {
  *
  * Computed up front because it crosses devices: a thermostat's reading may
  * belong to a Temperature Sensor elsewhere in the inventory.
+ *
+ * A sensor reading that is not current is left out. The thermostat then shows
+ * what it measures itself, which is current for as long as the thermostat is.
  */
 function readComfortTemperatures(
   observe: ObserveState,
   buckets: BucketMap,
   kinds: ReadonlyMap<string, DeviceKind>,
-  isFeedCurrent: FeedCurrency,
+  readCurrency: (deviceId: string) => FeedCurrency,
 ): Map<string, number> {
   const temperatures = new Map<string, number>()
 
@@ -238,6 +247,7 @@ function readComfortTemperatures(
       continue
     }
 
+    const isFeedCurrent = readCurrency(toDeviceId(sensorResourceId))
     const sensor = readTemperatureSensorState({
       state: observe,
       resourceId: sensorResourceId,
@@ -251,7 +261,7 @@ function readComfortTemperatures(
         KryptoniteBucket | undefined,
       isFeedCurrent,
     })
-    if (sensor.temperatureC !== undefined) {
+    if (sensor.temperatureC !== undefined && sensor.readingSource && isFeedCurrent[sensor.readingSource]) {
       temperatures.set(deviceId, sensor.temperatureC)
     }
   }
@@ -335,24 +345,34 @@ function buildThermostat(
   const { observe, buckets, deviceId, isFeedCurrent } = context
   const resourceId = toResourceId(deviceId)
 
-  // Whole, not field by field: an old mode beside a current setpoint would be a
-  // state the thermostat was never in.
-  const isRestPreferred = !isFeedCurrent.observe && isFeedCurrent.rest
-    && buckets.shared?.[deviceId] !== undefined
-  const fromObserve = observe.resource(resourceId) && !isRestPreferred
+  const fromObserve = observe.resource(resourceId)
     ? readThermostatFromObserve(observe, resourceId, { comfortTemperatureC })
     : undefined
-
   const fromRest = readThermostatFromRest(
     buckets.shared?.[deviceId] as SharedBucket | undefined,
     buckets.device?.[deviceId] as DeviceBucket | undefined,
   )
 
+  // Whole, not field by field: an old mode beside a current setpoint would be a
+  // state the thermostat was never in.
+  const isRestPreferred = !isFeedCurrent.observe && isFeedCurrent.rest
+    && buckets.shared?.[deviceId] !== undefined
+  const isFromObserve = fromObserve !== undefined && !isRestPreferred
+
   return {
     identity: buildIdentity(context, 'thermostat') as DeviceIdentity & { kind: 'thermostat' },
     state: {
-      ...mergeThermostatState(fromObserve, fromRest),
-      readingSource: fromObserve ? 'observe' : 'rest',
+      ...mergeThermostatState(
+        isFromObserve ? fromObserve : undefined,
+        !isFromObserve || isFeedCurrent.rest ? fromRest : undefined,
+      ),
+      // How the thermostat is built and set up, not a reading, so an outage of
+      // one feed does not change it.
+      canHeat: fromObserve?.canHeat ?? fromRest.canHeat,
+      canCool: fromObserve?.canCool ?? fromRest.canCool,
+      displayUnit: fromObserve?.displayUnit,
+      lastHvacMode: fromObserve?.lastHvacMode,
+      readingSource: isFromObserve ? 'observe' : 'rest',
     },
   }
 }

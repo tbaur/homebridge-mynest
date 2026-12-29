@@ -208,7 +208,7 @@ describe('GlobalEcoAccessory', () => {
     handler.updateAllEco(true)
     await expect(on.handleGetRequest()).resolves.toBe(true)
 
-    jest.mocked(platform.isFeedLive).mockReturnValue(false)
+    jest.mocked(platform.isHouseEcoLive).mockReturnValue(false)
     await expect(on.handleGetRequest()).rejects.toBe(-70402)
   })
 

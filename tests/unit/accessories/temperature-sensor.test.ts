@@ -7,6 +7,7 @@
  * @fileoverview The Nest Temperature Sensor accessory.
  */
 
+import type { PlatformAccessory } from 'homebridge'
 import { TemperatureSensorAccessory } from '../../../src/accessories/temperature-sensor'
 import type { DeviceOfKind, TemperatureSensorState } from '../../../src/types/device'
 import {
@@ -18,9 +19,10 @@ import {
 } from '../../helpers/hap'
 import { createRecordingLogger } from '../../helpers/logger'
 
-function build(state: TemperatureSensorState) {
+function build(state: TemperatureSensorState, restoreCache?: (accessory: PlatformAccessory) => void) {
   const platform = createPlatformStub()
   const accessory = createAccessory('Study Sensor')
+  restoreCache?.(accessory)
   const log = createRecordingLogger()
 
   const device: DeviceOfKind<'temperature_sensor'> = {
@@ -129,6 +131,37 @@ describe('TemperatureSensorAccessory', () => {
     await expect(request(Service.Battery, Characteristic.StatusLowBattery)).rejects.toBe(-70402)
     expect(accessory.getService(Service.TemperatureSensor as never)!
       .testCharacteristic(Characteristic.StatusLowBattery as never)).toBe(false)
+  })
+
+  describe('battery values from an earlier run', () => {
+    const cached = (accessory: PlatformAccessory): void => {
+      accessory.addService(Service.TemperatureSensor as never)
+        .getCharacteristic(Characteristic.StatusLowBattery as never).updateValue(0)
+      accessory.addService(Service.Battery as never)
+        .getCharacteristic(Characteristic.BatteryLevel as never).updateValue(0)
+    }
+
+    it('are taken off when Nest reports none, because they would fail every read', () => {
+      const { accessory, handler, device, read } = build({ temperatureC: 18 }, cached)
+      const battery = accessory.getService(Service.Battery as never)!
+      const sensor = accessory.getService(Service.TemperatureSensor as never)!
+
+      expect(battery.testCharacteristic(Characteristic.BatteryLevel as never)).toBe(false)
+      expect(sensor.testCharacteristic(Characteristic.StatusLowBattery as never)).toBe(false)
+
+      handler.update({ ...device, state: { temperatureC: 18, batteryLevel: 60, isBatteryLow: false } })
+      expect(read(Service.Battery, Characteristic.BatteryLevel)).toBe(60)
+      handler.update({ ...device, state: { temperatureC: 18 } })
+      expect(battery.testCharacteristic(Characteristic.BatteryLevel as never)).toBe(true)
+    })
+
+    it('stay when Nest reports them', () => {
+      const { accessory, read } = build({ temperatureC: 18, batteryLevel: 60, isBatteryLow: false }, cached)
+
+      expect(read(Service.Battery, Characteristic.BatteryLevel)).toBe(60)
+      expect(accessory.getService(Service.TemperatureSensor as never)!
+        .testCharacteristic(Characteristic.StatusLowBattery as never)).toBe(true)
+    })
   })
 
   it('publishes a real 0 °C without a fault', () => {

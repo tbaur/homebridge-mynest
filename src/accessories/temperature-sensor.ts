@@ -11,7 +11,7 @@
  * few minutes. That is the device, not the plugin.
  */
 
-import type { CharacteristicValue, PlatformAccessory, Service } from 'homebridge'
+import type { Characteristic, CharacteristicValue, PlatformAccessory, Service } from 'homebridge'
 import type { NestDevice, TemperatureSensorState } from '../types/device'
 import type { Logger } from '../utils/logger'
 import type { MyNestPlatform } from '../platform'
@@ -68,7 +68,21 @@ export class TemperatureSensorAccessory extends NestAccessory<TemperatureSensorS
       () => this.#toLowBatteryValue(),
       { unavailable: this.noResponse },
     )
+    // One from an earlier run can be in the cache, and until it is bound it
+    // refuses every read. Nest may never report a value for it.
+    if (this.state.batteryLevel === undefined) {
+      this.#removeCharacteristic(this.#battery, Characteristic.BatteryLevel)
+    }
+    if (this.state.isBatteryLow === undefined) {
+      this.#removeCharacteristic(this.#service, Characteristic.StatusLowBattery)
+    }
     this.#bindBattery()
+  }
+
+  #removeCharacteristic(service: Service, type: typeof Characteristic.BatteryLevel): void {
+    if (service.testCharacteristic(type)) {
+      service.removeCharacteristic(service.getCharacteristic(type))
+    }
   }
 
   protected onServicesMayChange(): void {

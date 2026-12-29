@@ -40,7 +40,20 @@ class TemperatureSensorAccessory extends base_1.NestAccessory {
         this.#battery.setCharacteristic(Characteristic.Name, `${this.identity.name} Battery`);
         this.#battery.setCharacteristic(Characteristic.ChargingState, Characteristic.ChargingState.NOT_CHARGEABLE);
         this.binder.bind(this.#battery, Characteristic.StatusLowBattery, () => this.#toLowBatteryValue(), { unavailable: this.noResponse });
+        // One from an earlier run can be in the cache, and until it is bound it
+        // refuses every read. Nest may never report a value for it.
+        if (this.state.batteryLevel === undefined) {
+            this.#removeCharacteristic(this.#battery, Characteristic.BatteryLevel);
+        }
+        if (this.state.isBatteryLow === undefined) {
+            this.#removeCharacteristic(this.#service, Characteristic.StatusLowBattery);
+        }
         this.#bindBattery();
+    }
+    #removeCharacteristic(service, type) {
+        if (service.testCharacteristic(type)) {
+            service.removeCharacteristic(service.getCharacteristic(type));
+        }
     }
     onServicesMayChange() {
         this.#bindBattery();

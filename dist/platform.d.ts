@@ -13,8 +13,8 @@
  */
 import type { API, Characteristic, DynamicPlatformPlugin, Logging, PlatformAccessory, PlatformConfig, Service } from 'homebridge';
 import type { ResolvedConfig } from './types/config';
-import { type HvacMode, type ReadingSource, type ThermostatState } from './types/device';
-import { type ThermostatSetpointWrite } from './api/thermostat-write';
+import { type ReadingSource, type ThermostatState } from './types/device';
+import { type SetpointPatch, type ThermostatSetpointWrite } from './api/thermostat-write';
 export declare class MyNestPlatform implements DynamicPlatformPlugin {
     #private;
     readonly Service: typeof Service;
@@ -24,8 +24,17 @@ export declare class MyNestPlatform implements DynamicPlatformPlugin {
     get resolvedConfig(): ResolvedConfig;
     /** Homebridge replays cached accessories here before `didFinishLaunching`. */
     configureAccessory(accessory: PlatformAccessory): void;
-    /** Whether readings that came from a feed still describe the house. */
-    isFeedLive(source: ReadingSource): boolean;
+    /** Whether what a feed has said about a device still describes it. */
+    isFeedLive(source: ReadingSource, deviceId: string): boolean;
+    /** Whether Nest vouches for every thermostat that the house Eco switch sums up. */
+    isHouseEcoLive(): boolean;
+    /**
+     * Number of the HomeKit request that is being handled.
+     *
+     * HAP starts every change of one request in the same tick, so the changes of
+     * a scene share a number and none of them is newer than the others.
+     */
+    currentRequest(): number;
     /**
      * Apply a HomeKit-originated thermostat change via Nest BatchUpdateState.
      *
@@ -33,14 +42,11 @@ export declare class MyNestPlatform implements DynamicPlatformPlugin {
      * HomeKit presentation without guessing at HVAC writes. The accessory logs
      * the user-facing success / ignore line.
      *
+     * @param request The HomeKit request the change came with, from
+     *   {@link currentRequest}.
      * @returns The write that was sent, or `null` when control is off.
      */
-    applyThermostatWrite(deviceId: string, state: ThermostatState, patch: Partial<{
-        mode: HvacMode;
-        targetTemperatureC: number;
-        targetTemperatureLowC: number;
-        targetTemperatureHighC: number;
-    }>): Promise<ThermostatSetpointWrite | null>;
+    applyThermostatWrite(deviceId: string, state: ThermostatState, patch: SetpointPatch, request: number): Promise<ThermostatSetpointWrite | null>;
     /**
      * Set Eco on one thermostat via Nest BatchUpdateState.
      *

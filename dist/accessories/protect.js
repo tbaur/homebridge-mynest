@@ -26,8 +26,8 @@
  * missing number faults the sensor and does not write a clear. When REST later
  * goes stale, tiles stay published (so HomeKit rooms and automations survive)
  * but are marked inactive and faulted. A "clear" that nobody can vouch for any
- * more answers "No Response", and an alarm stays an alarm until Nest says
- * otherwise. See `docs/PROTOCOL.md`.
+ * more answers "No Response", and an alarm stays an alarm until Nest reports a
+ * clear over a live feed. See `docs/PROTOCOL.md`.
  */
 var _a;
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -131,18 +131,26 @@ class ProtectAccessory extends base_1.NestAccessory {
      * house that somebody checked. A detected alarm is answered however old it
      * is: a failed read would hide it, and in the accessory list HAP replaces a
      * failed read with its default, which is a clear.
+     *
+     * Only a clear that Nest reports over a live feed ends an alarm. It does so
+     * for an offline Protect too, or HomeKit would show smoke for as long as the
+     * Protect stays away. The tile stays inactive and faulted.
      */
     #bindAlarmLevel(service, type, readLevel, values) {
         const characteristic = service.getCharacteristic(type);
+        const isRaised = () => characteristic.value === values.detected;
         const read = () => {
             const level = readLevel();
-            if (level === undefined) {
-                return characteristic.value === values.detected ? values.detected : undefined;
+            if (level !== undefined && level !== 'ok') {
+                return values.detected;
             }
-            return level === 'ok' ? values.clear : values.detected;
+            if (isRaised() && !(level === 'ok' && this.isReadingCurrent('rest'))) {
+                return values.detected;
+            }
+            return level === undefined ? undefined : values.clear;
         };
         this.binder.bind(service, type, read, {
-            isCurrent: () => read() === values.detected || this.#isSourceCurrent('rest'),
+            isCurrent: () => isRaised() || read() === values.detected || this.#isSourceCurrent('rest'),
             unavailable: this.noResponse,
         });
     }

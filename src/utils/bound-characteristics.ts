@@ -203,7 +203,7 @@ export class CharacteristicBinder {
         continue
       }
 
-      binding.characteristic.updateValue(value)
+      push(binding.characteristic, value)
     }
   }
 
@@ -230,6 +230,22 @@ export class CharacteristicBinder {
     } else {
       this.#log.debug(message)
     }
+  }
+}
+
+/**
+ * Send a value to HomeKit, also to a phone whose last read failed.
+ *
+ * HAP drops a value that equals the stored one. After a failed read that phone
+ * shows "No Response", so without an event it would keep doing so until it
+ * happens to read again. `statusCode` is non-zero from the failure until the
+ * next good answer.
+ */
+function push(characteristic: Characteristic, value: CharacteristicValue): void {
+  const { statusCode, value: previous } = characteristic
+  characteristic.updateValue(value)
+  if (statusCode !== 0 && previous !== null && characteristic.value === previous) {
+    characteristic.sendEventNotification(previous)
   }
 }
 

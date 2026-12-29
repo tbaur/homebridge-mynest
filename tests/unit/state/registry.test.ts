@@ -85,11 +85,11 @@ describe('buildInventory', () => {
     const shared = {
       shared: { [THERMOSTAT_ID]: { current_temperature: 24, target_temperature_type: 'off' } },
     }
-    const read = (isFeedCurrent: { observe: boolean, rest: boolean }, from: BucketMap = shared) => buildInventory({
+    const read = (live: { observe: boolean, rest: boolean }, from: BucketMap = shared) => buildInventory({
       observe: observeWithEverything(),
       buckets: from,
       ignoredDeviceIds: empty,
-      isFeedCurrent,
+      isFeedLive: (source) => live[source],
     }).thermostats.get(THERMOSTAT_ID)?.state
 
     expect(read({ observe: true, rest: true })).toMatchObject({ mode: 'heat', readingSource: 'observe' })
@@ -97,6 +97,64 @@ describe('buildInventory', () => {
       .toMatchObject({ mode: 'off', currentTemperatureC: 24, readingSource: 'rest' })
     expect(read({ observe: false, rest: false })).toMatchObject({ mode: 'heat', readingSource: 'observe' })
     expect(read({ observe: false, rest: true }, {})).toMatchObject({ mode: 'heat', readingSource: 'observe' })
+  })
+
+  it('keeps the unit and the equipment of a thermostat that is read from REST', () => {
+    const observe = observeWithEverything()
+    observe.apply(decodeFrame(buildFrame([{
+      resourceId: `DEVICE_${THERMOSTAT_ID}`,
+      key: 'display_settings',
+      typeName: 'nest.trait.hvac.DisplaySettingsTrait',
+      value: { units: 'DEGREES_F' },
+    }])).traits)
+    const inventory = buildInventory({
+      observe,
+      buckets: { shared: { [THERMOSTAT_ID]: { current_temperature: 24, target_temperature_type: 'off' } } },
+      ignoredDeviceIds: empty,
+      isFeedLive: (source) => source === 'rest',
+    })
+
+    expect(inventory.thermostats.get(THERMOSTAT_ID)?.state).toMatchObject({
+      readingSource: 'rest', mode: 'off', displayUnit: 'F', lastHvacMode: 'heat', canHeat: true, canCool: false,
+    })
+  })
+
+  it('leaves an old REST reading out of a thermostat that is read from Observe', () => {
+    const inventory = buildInventory({
+      observe: observeWithEverything(),
+      buckets: { device: { [THERMOSTAT_ID]: { current_humidity: 40 } } },
+      ignoredDeviceIds: empty,
+      isFeedLive: (source) => source === 'observe',
+    })
+
+    expect(inventory.thermostats.get(THERMOSTAT_ID)?.state).toMatchObject({ mode: 'heat', currentHumidity: undefined })
+  })
+
+  it('shows what a thermostat measures itself once the sensor it follows is not current', () => {
+    const observe = new ObserveState()
+    observe.apply(decodeFrame(buildFrame([
+      ...heatingThermostatTraits(`DEVICE_${THERMOSTAT_ID}`),
+      {
+        resourceId: `DEVICE_${THERMOSTAT_ID}`,
+        key: 'remote_comfort_sensing_settings',
+        typeName: 'nest.trait.hvac.RemoteComfortSensingSettingsTrait',
+        value: {
+          activeRcsSelection: {
+            rcsSourceType: 'RCS_SOURCE_TYPE_SINGLE_SENSOR',
+            activeRcsSensor: { resourceId: `DEVICE_${SENSOR_ID}` },
+          },
+        },
+      },
+    ])).traits)
+    const read = (isRestLive: boolean) => buildInventory({
+      observe,
+      buckets: { kryptonite: { [SENSOR_ID]: { current_temperature: 25 } } },
+      ignoredDeviceIds: empty,
+      isFeedLive: (source) => source === 'observe' || isRestLive,
+    }).thermostats.get(THERMOSTAT_ID)?.state.currentTemperatureC
+
+    expect(read(true)).toBe(25)
+    expect(read(false)).toBe(19.5)
   })
 
   it('unions both transports without duplicating shared devices', () => {

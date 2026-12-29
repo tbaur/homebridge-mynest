@@ -217,6 +217,19 @@ describe('readProtectState', () => {
     expect(state.isLinePowered).toBe(true)
   })
 
+  it('does not know whether a Protect is online while Observe is down', () => {
+    // The last word before the outage would otherwise hide a clear or an alarm
+    // that REST still reports.
+    const state = readProtectState({
+      state: observeWithProtect(),
+      resourceId: RESOURCE_ID,
+      topaz: wiredTopaz,
+      isFeedCurrent: { observe: false, rest: true },
+    })
+
+    expect(state.isOnline).toBeUndefined()
+  })
+
   it('reports battery health from Observe when REST is absent', () => {
     const state = readProtectState({
       state: observeWithProtect(),

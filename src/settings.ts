@@ -329,6 +329,15 @@ export const FORBIDDEN_REPROBE_MS = 15 * 60_000
 export const SESSION_EXPIRY_MARGIN_MS = 10 * 60_000
 
 /**
+ * Wait before a renewal is tried again, when it failed and the current token
+ * still works.
+ *
+ * Each try can take a minute or more, and REST polling waits for it. Several
+ * tries still fit into {@link SESSION_EXPIRY_MARGIN_MS}.
+ */
+export const SESSION_RENEWAL_RETRY_MS = 2 * 60_000
+
+/**
  * Lifetime requested for each Nest token, and assumed when the response does
  * not state one.
  */

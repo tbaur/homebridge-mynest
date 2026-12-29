@@ -31,6 +31,8 @@ import { buildFrame, heatingThermostatTraits, protectTraits } from '../helpers/o
 
 let options: NestTransportOptions
 let status: Partial<TransportStatus> = {}
+/** Devices whose Observe readings are from before an outage. */
+let outdated: string[] = []
 let bootBuckets: BucketMap = {}
 
 jest.mock('../../src/api/transport', () => {
@@ -61,7 +63,6 @@ jest.mock('../../src/api/transport', () => {
         lastObserveFrameAgeSec: null,
         lastRestSuccessAgeSec: 0,
         isRestAlarmFeedAvailable: true,
-        isObserveDataCurrent: true,
         isRestDataCurrent: true,
         isDecodeDegraded: false,
         circuitBreaker: { rest: { ...closed }, observe: { ...closed } },
@@ -77,6 +78,10 @@ jest.mock('../../src/api/transport', () => {
 
     stop(): void {
       // Nothing to release.
+    }
+
+    isObserveCurrent(resourceId: string): boolean {
+      return !outdated.includes(resourceId)
     }
 
     updateThermostatSettings(): Promise<void> {
@@ -117,6 +122,7 @@ describe('MyNestPlatform lifecycle', () => {
     api = new FakeHomebridgeApi()
     log = createHomebridgeLogging()
     status = {}
+    outdated = []
     bootBuckets = {}
   })
 
@@ -434,6 +440,40 @@ describe('MyNestPlatform lifecycle', () => {
     expect(log.warns).toEqual([])
   })
 
+  it('releases a thermostat that Nest dropped, so no timer logs afterwards', async () => {
+    const cached = cachedThermostat('THERM01')
+    await launch([cached], { allowThermostatControl: true })
+    observeBurst([...ecoTraits('THERM01', 'ON'), ...ecoTraits('THERM02', 'ON')], 1)
+
+    observeBurst(ecoTraits('THERM02', 'ON'), 2)
+    await on(cached).handleSetRequest(false)
+    observeBurst(ecoTraits('THERM02', 'ON'), 3)
+    expect(api.unregistered).toEqual([cached])
+    log.warns.length = 0
+    jest.advanceTimersByTime(THERMOSTAT_WRITE_ECHO_MAX_MS + 1)
+
+    expect(log.warns).toEqual([])
+  })
+
+  it('tells a phone that saw No Response when the same value is current again', async () => {
+    const cached = cachedThermostat('THERM01')
+    const current = cached.getService(api.hap.Service.Thermostat)!
+      .getCharacteristic(api.hap.Characteristic.CurrentTemperature)
+    current.updateValue(19.5)
+    await launch([cached])
+    await expect(current.handleGetRequest()).rejects.toBe(NO_RESPONSE)
+    const events: unknown[] = []
+    current.on('change', ({ reason, newValue }) => {
+      if (String(reason) === 'event') {
+        events.push(newValue)
+      }
+    })
+
+    observeBurst(thermostat('THERM01'), 1)
+
+    expect(events).toEqual([19.5])
+  })
+
   describe('a thermostat whose feed is lost', () => {
     it('answers No Response while the outage lasts, and recovers', async () => {
       const cached = cachedThermostat('THERM01')
@@ -443,11 +483,11 @@ describe('MyNestPlatform lifecycle', () => {
         .getCharacteristic(api.hap.Characteristic.CurrentTemperature)
       await expect(current.handleGetRequest()).resolves.toBe(19.5)
 
-      status = { ...status, isObserveDataCurrent: false }
+      outdated = ['DEVICE_THERM01']
       await expect(current.handleGetRequest()).rejects.toBe(NO_RESPONSE)
       await expect(readOn(cached)).rejects.toBe(NO_RESPONSE)
 
-      status = { ...status, isObserveDataCurrent: true }
+      outdated = []
       await expect(current.handleGetRequest()).resolves.toBe(19.5)
     })
 
@@ -603,6 +643,79 @@ describe('MyNestPlatform lifecycle', () => {
         await expect(newer).resolves.toBeUndefined()
         expect(await older).toBe(NO_RESPONSE)
         expect(on(ecoSwitch).value).toBe(false)
+      })
+    })
+
+    it('answers No Response while the report of one thermostat is from before an outage', async () => {
+      const ecoSwitch = cachedEcoSwitch(false)
+      await launch([ecoSwitch], { exposeGlobalEcoSwitch: true })
+      observeBurst([...ecoTraits('THERM01', 'ON'), ...ecoTraits('THERM02', 'ON')], 1)
+      await expect(readOn(ecoSwitch)).resolves.toBe(true)
+
+      outdated = ['DEVICE_THERM02']
+
+      await expect(readOn(ecoSwitch)).rejects.toBe(NO_RESPONSE)
+    })
+
+    describe('and a temperature change', () => {
+      const CONTROL = { allowThermostatControl: true, exposeGlobalEcoSwitch: true }
+      const ids = ['THERM01', 'THERM02', 'THERM03']
+
+      /** Launch with three thermostats. The last one is not in the first batch of a house command. */
+      async function launchHouse(eco: 'ON' | 'OFF') {
+        const sent: string[] = []
+        const waiting: Array<() => void> = []
+        jest.spyOn(transportModule.NestTransport.prototype, 'updateEcoMode')
+          .mockImplementation((resourceId, ecoOn) => {
+            sent.push(`${resourceId} eco ${ecoOn ? 'on' : 'off'}`)
+            return new Promise<void>((resolve) => { waiting.push(resolve) })
+          })
+        jest.spyOn(transportModule.NestTransport.prototype, 'updateThermostatSettings')
+          .mockImplementation(({ resourceId, clearEco }) => {
+            sent.push(`${resourceId} temperature${clearEco ? ' + eco off' : ''}`)
+            return Promise.resolve()
+          })
+        const ecoSwitch = cachedEcoSwitch(false)
+        await launch([ecoSwitch], CONTROL)
+        observeBurst(ids.flatMap((id) => [...ecoTraits(id, id === 'THERM03' ? eco : 'OFF')]), 1)
+        const target = api.registered.find((accessory) => deviceIds([accessory])[0] === 'THERM03')!
+          .getService(api.hap.Service.Thermostat)!
+          .getCharacteristic(api.hap.Characteristic.TargetTemperature)
+        const settle = async (): Promise<void> => {
+          for (let round = 0; round < 20; round++) {
+            waiting.splice(0).forEach((resolve) => resolve())
+            await jest.advanceTimersByTimeAsync(1)
+          }
+        }
+        return { sent, target, settle, ecoSwitch }
+      }
+
+      it.each(['ON', 'OFF'] as const)('does not undo one that is newer, on a thermostat with Eco %s', async (eco) => {
+        const { sent, target, settle, ecoSwitch } = await launchHouse(eco)
+
+        const house = on(ecoSwitch).handleSetRequest(true).catch((error: unknown) => error)
+        await jest.advanceTimersByTimeAsync(1)
+        const change = target.handleSetRequest(22)
+        await jest.advanceTimersByTimeAsync(1)
+        await settle()
+
+        await expect(change).resolves.toBeUndefined()
+        expect(sent.filter((line) => line.startsWith('DEVICE_THERM03')))
+          .toEqual(['DEVICE_THERM03 temperature + eco off'])
+        expect(await house).toBe(NO_RESPONSE)
+      })
+
+      it('leaves Eco on when one scene asks for both', async () => {
+        const { sent, target, settle, ecoSwitch } = await launchHouse('ON')
+
+        const house = on(ecoSwitch).handleSetRequest(true)
+        const change = target.handleSetRequest(22)
+        await jest.advanceTimersByTimeAsync(1)
+        await settle()
+
+        await expect(Promise.all([house, change])).resolves.toBeDefined()
+        expect(sent.filter((line) => line.startsWith('DEVICE_THERM03')))
+          .toEqual(['DEVICE_THERM03 temperature', 'DEVICE_THERM03 eco on'])
       })
     })
 

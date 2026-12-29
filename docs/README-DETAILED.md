@@ -62,7 +62,7 @@ Install and a short options table live in the [README](../README.md). This page 
 
 | Nest device | HomeKit accessory | Notes |
 | --- | --- | --- |
-| Thermostat | Thermostat + Eco Mode switch | Observe is source of truth. Modern thermostats may be missing from REST entirely. Mode, setpoints, and Eco are writable only when `allowThermostatControl` is on. Optional house-wide Eco switch via `exposeGlobalEcoSwitch`. The temperature, mode, activity and setpoints answer No Response until Nest has reported them. A real 0°C is kept. When the thermostat follows a Temperature Sensor, its current temperature updates with that sensor. |
+| Thermostat | Thermostat + Eco Mode switch | Observe is source of truth. Modern thermostats may be missing from REST entirely. Mode, setpoints, and Eco are writable only when `allowThermostatControl` is on. The Eco Mode switch is added once Observe reports the thermostat, because REST does not carry Eco. Optional house-wide Eco switch via `exposeGlobalEcoSwitch`. The temperature, mode, activity and setpoints answer No Response until Nest has reported them. A real 0°C is kept. When the thermostat follows a Temperature Sensor, its current temperature updates with that sensor. If that sensor's reading is not current, the thermostat shows what it measures itself. |
 | Nest Protect | Smoke + CO (+ optional occupancy / temp) | Both sensors are always published. A missing REST number faults that sensor. Battery-low status can still come from Observe. The smoke and CO tiles stay inactive while that sensor has no REST number or the REST feed is stale, including when Observe says the Protect is online. A clear that is no longer current answers No Response. |
 | Temperature Sensor | Temperature Sensor | Battery + temperature (`kryptonite`). A missing temperature faults the sensor and answers No Response. HomeKit's 0°C default is not a reading. The battery level is left out until Nest reports one. |
 
@@ -95,7 +95,7 @@ Every Protect publishes a smoke sensor and a CO sensor. A live REST `smoke_statu
 
 The service stays, so rooms and automations keep their targets, and the sensor answers No Response. An Observe-only Protect is that case until REST reports a number.
 
-If REST later goes down, those tiles stay in HomeKit and are marked inactive and faulted at once. The Home app and automations can ignore those marks, so a clear also turns into **No Response** once Nest has not answered for about 13 minutes, and at once when the plugin stops or Nest reports the Protect offline. A smoke or CO alarm that was already raised is different: it stays raised until Nest reports a clear, even across a restart. An `app_launch` that is empty or under half the previous object count does not count as that refresh. Battery-low status can still come from Observe. The smoke and CO tiles stay inactive while the REST feed is stale, including when Observe says the Protect is online.
+If REST later goes down, those tiles stay in HomeKit and are marked inactive and faulted at once. The Home app and automations can ignore those marks, so a clear also turns into **No Response** once Nest has not answered for about 13 minutes, and at once when the plugin stops or Nest reports the Protect offline. A smoke or CO alarm that was already raised is different: it stays raised until Nest reports a clear, even across a restart. That clear ends it for a Protect that is offline too, and the tile stays inactive and faulted. An `app_launch` that is empty or under half the previous object count does not count as that refresh. Battery-low status can still come from Observe. The smoke and CO tiles stay inactive while the REST feed is stale, including when Observe says the Protect is online.
 
 The plugin does not invent an all-clear from unverified Observe fields.
 
@@ -104,11 +104,13 @@ The plugin does not invent an all-clear from unverified Observe fields.
 Every tile answers **No Response** when the plugin cannot vouch for the value, because a temperature, a mode or a smoke clear from hours ago looks the same as a current one. The one exception is a smoke or CO alarm that was already raised, see [Smoke and CO honesty](#smoke-and-co-honesty). This happens:
 
 - After a restart, until Nest has reported the device. Changes made in that time fail instead of being lost.
-- When the feed that carries the reading has been down for about five minutes. A short drop, the half-hourly stream recycle and a session renewal are shorter, so they do not show. A device that both feeds report is read from the one that is up. A reading that only REST carries is allowed about 13 minutes without an answer from Nest, because a quiet house can go up to 8 minutes without one.
+- When the feed that carries the reading has been down for about five minutes, or came back without naming the device. A short drop, the half-hourly stream recycle and a session renewal are shorter, so they do not show. A device that both feeds report is read from the one that is up. A reading that only REST carries is allowed about 13 minutes without an answer from Nest, because a quiet house can go up to 8 minutes without one.
 - When Nest stops reporting the device, or reports a Protect offline.
 - While the plugin is stopped, because the sign-in was rejected or the config cannot be used.
 
-It clears on its own when Nest reports again. A temperature change is also refused while the thermostat's current mode is not known: Nest takes the mode and the setpoints together, so sending an old mode could start a system that someone has switched off. Changing the mode, including to Off, is still sent.
+It clears on its own when Nest reports again. Nest takes the mode and the setpoints together, so a change is also refused while the plugin does not know the rest: a temperature while the mode is not current, because an old mode could start a system that someone has switched off, and a mode while the setpoints are not current, because old ones would overwrite the real ones. Turning a thermostat Off is always sent.
+
+A newer change does not wait for an older one that hangs. The plugin ends the older one and sends both together. If the newer change replaces the older value, HomeKit is told that the older one failed.
 
 A mode, setpoint or Eco change that Nest accepts is shown at once. If Nest does not report it back within a minute, the plugin logs that and goes back to what Nest reports.
 

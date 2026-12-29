@@ -25,9 +25,10 @@ import {
   NEST_TOKEN_LIFETIME_SEC,
   SESSION_EXPIRY_MARGIN_MS,
   SESSION_REJECT_GRACE_MS,
+  SESSION_RENEWAL_RETRY_MS,
   resolveEndpoints,
 } from '../../../src/settings'
-import { AuthenticationError } from '../../../src/errors'
+import { AuthenticationError, RateLimitError } from '../../../src/errors'
 import type { FetchLike } from '../../../src/api/http'
 import type { BucketMap } from '../../../src/types/nest'
 import { loadSchemas, type TraitUpdate } from '../../../src/api/protobuf'
@@ -1109,6 +1110,98 @@ describe('NestTransport loop recovery', () => {
     expect(fatals[0]).toBeInstanceOf(AuthenticationError)
   })
 
+  describe('when a renewal fails while the token still works', () => {
+    const RENEWAL_DUE_MS = NEST_TOKEN_LIFETIME_SEC * 1_000 - SESSION_EXPIRY_MARGIN_MS + 1_000
+
+    /** A sign-in that works once and then fails without rejecting the account. */
+    function failingRenewal() {
+      const working = createTokenSource()
+      const attempts = { count: 0, isDown: false }
+      return {
+        attempts,
+        auth: {
+          mintToken: async () => {
+            if (attempts.isDown) {
+              attempts.count++
+              throw new RateLimitError('sign-in is busy', { retryAfterMs: 1 })
+            }
+            return working.mintToken()
+          },
+        },
+      }
+    }
+
+    it('keeps polling REST with the current session, without a sign-in on every cycle', async () => {
+      const clock = shiftableClock()
+      const { auth, attempts } = failingRenewal()
+      const { fetch, counts } = routedFetch({
+        subscribe: () => new Response(JSON.stringify({ objects: [] }), { status: 200 }),
+      })
+      const { transport, log } = createTransport({ auth, fetchImpl: fetch })
+
+      try {
+        await transport.start()
+        attempts.isDown = true
+        clock.advance(RENEWAL_DUE_MS)
+        await waitUntil(() => attempts.count > 0)
+        const before = counts.subscribe
+        await waitUntil(() => counts.subscribe >= before + 5)
+
+        expect(counts.subscribe).toBeGreaterThanOrEqual(before + 5)
+        const perRenewal = attempts.count
+        expect(log.warns.join('\n')).toMatch(/Could not renew the Nest session, using the current one/)
+        expect(log.warns.join('\n')).not.toMatch(/failed 1x in a row/)
+
+        clock.advance(SESSION_RENEWAL_RETRY_MS)
+        await waitUntil(() => attempts.count > perRenewal)
+        expect(attempts.count).toBeGreaterThan(perRenewal)
+      } finally {
+        transport.stop()
+        clock.restore()
+      }
+    })
+
+    it('stops using the session once its token has expired', async () => {
+      const clock = shiftableClock()
+      const { auth, attempts } = failingRenewal()
+      const { transport, log } = createTransport({ auth })
+
+      try {
+        await transport.start()
+        attempts.isDown = true
+        clock.advance(NEST_TOKEN_LIFETIME_SEC * 1_000 + 1_000)
+
+        await expect(transport.updateEcoMode('DEVICE_0001', false)).rejects.toThrow(/sign-in is busy/)
+        expect(log.warns.join('\n')).not.toMatch(/using the current one/)
+      } finally {
+        transport.stop()
+        clock.restore()
+      }
+    })
+
+    it('sends a thermostat write at once', async () => {
+      const clock = shiftableClock()
+      const { auth, attempts } = failingRenewal()
+      const { fetch: base } = routedFetch({})
+      const fetch = (async (url: unknown, init: RequestInit = {}) => String(url).includes('BatchUpdateState')
+        ? new Response(new Uint8Array(), { status: 200 })
+        : base(String(url), init)) as unknown as FetchLike
+      const { transport } = createTransport({ auth, fetchImpl: fetch })
+
+      try {
+        await transport.start()
+        attempts.isDown = true
+        clock.advance(RENEWAL_DUE_MS)
+
+        await expect(transport.updateEcoMode('DEVICE_0001', false)).resolves.toBeUndefined()
+        expect(attempts.count).toBe(0)
+      } finally {
+        transport.stop()
+        clock.restore()
+      }
+    })
+  })
+
   it('keeps the base reconnect delay after productive Observe sessions that reset', async () => {
     jest.spyOn(Math, 'random').mockReturnValue(1)
     retryMock.sleep.mockClear()
@@ -1133,29 +1226,74 @@ describe('NestTransport loop recovery', () => {
 
     try {
       await transport.start()
-      expect(transport.status.isObserveDataCurrent).toBe(false)
+      expect(transport.isObserveCurrent('DEVICE_0001')).toBe(false)
 
       const connection = await http2.session()
       connection.push(buildFrame(heatingThermostatTraits('DEVICE_0001')))
-      expect(transport.status.isObserveDataCurrent).toBe(true)
+      expect(transport.isObserveCurrent('DEVICE_0001')).toBe(true)
 
       connection.failStream('stream reset')
       await waitUntil(() => http2.origins.length === 2)
-      expect(transport.status.isObserveDataCurrent).toBe(true)
+      expect(transport.isObserveCurrent('DEVICE_0001')).toBe(true)
 
       clock.advance(FEED_LOSS_GRACE_MS + 60_000)
-      expect(transport.status.isObserveDataCurrent).toBe(false)
+      expect(transport.isObserveCurrent('DEVICE_0001')).toBe(false)
 
       const second = await http2.session()
       second.push(buildFrame(heatingThermostatTraits('DEVICE_0001')))
-      expect(transport.status.isObserveDataCurrent).toBe(true)
+      expect(transport.isObserveCurrent('DEVICE_0001')).toBe(true)
 
       transport.stop()
-      expect(transport.status.isObserveDataCurrent).toBe(false)
+      expect(transport.isObserveCurrent('DEVICE_0001')).toBe(false)
     } finally {
       transport.stop()
       clock.restore()
     }
+  })
+
+  describe('when readings of a device run out', () => {
+    beforeEach(() => {
+      jest.useFakeTimers({ now: 0 })
+    })
+
+    afterEach(() => {
+      jest.useRealTimers()
+    })
+
+    /** Name one device, then end the stream that named it. */
+    async function loseDevice() {
+      const onReadingCurrencyChange = jest.fn()
+      const { transport, http2 } = createTransport({ onReadingCurrencyChange })
+      await transport.start()
+      const connection = await http2.session()
+      connection.push(buildFrame(heatingThermostatTraits('DEVICE_0001')))
+      expect(onReadingCurrencyChange).toHaveBeenCalledTimes(1)
+      connection.push(buildFrame(heatingThermostatTraits('DEVICE_0001')))
+      expect(onReadingCurrencyChange).toHaveBeenCalledTimes(1)
+      connection.failStream('stream reset')
+      await jest.advanceTimersByTimeAsync(FEED_LOSS_GRACE_MS - 1_000)
+      expect(onReadingCurrencyChange).toHaveBeenCalledTimes(1)
+      return { transport, onReadingCurrencyChange }
+    }
+
+    it('tells the platform at that moment, because nothing else causes a sync', async () => {
+      const { transport, onReadingCurrencyChange } = await loseDevice()
+
+      await jest.advanceTimersByTimeAsync(1_001)
+
+      expect(transport.isObserveCurrent('DEVICE_0001')).toBe(false)
+      expect(onReadingCurrencyChange).toHaveBeenCalledTimes(2)
+      transport.stop()
+    })
+
+    it('stays silent once it is stopped', async () => {
+      const { transport, onReadingCurrencyChange } = await loseDevice()
+
+      transport.stop()
+      await jest.advanceTimersByTimeAsync(FEED_LOSS_GRACE_MS)
+
+      expect(onReadingCurrencyChange).toHaveBeenCalledTimes(1)
+    })
   })
 
   it('counts REST readings as current until Nest has not answered for a long time', async () => {

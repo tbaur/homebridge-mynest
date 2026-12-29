@@ -90,7 +90,7 @@ class NestAccessory {
     };
     /** Whether Nest still reports this device and the feed behind a reading is up. */
     isReadingCurrent(source = 'observe') {
-        return !this.isUnreported && this.platform.isFeedLive(source);
+        return !this.isUnreported && this.platform.isFeedLive(source, this.deviceId);
     }
     /**
      * Remove every service this accessory published, before another kind of

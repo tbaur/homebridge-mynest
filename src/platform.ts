@@ -36,7 +36,6 @@ import {
   isDeviceOfKind,
   type DeviceInventory,
   type DeviceKind,
-  type HvacMode,
   type NestDevice,
   type ReadingSource,
   type ThermostatState,
@@ -62,6 +61,7 @@ import { NestSignals, PAGERDUTY_STARTUP_LOG, type StopReason } from './nest-sign
 import { PagerDutySignals } from './pagerduty-signals'
 import {
   buildThermostatSetpointWrite,
+  type SetpointPatch,
   type ThermostatSetpointWrite,
 } from './api/thermostat-write'
 import {
@@ -198,12 +198,16 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
   /** Optional house-wide Eco switch (not a Nest device). */
   #globalEco: GlobalEcoAccessory | null = null
   /**
-   * What the newest Eco command asked of each thermostat.
+   * What the newest command asked of each thermostat's Eco mode, and with which
+   * HomeKit request.
    *
    * A house-wide command reaches the thermostats a few at a time, so a newer
    * command can overtake it. The older one then skips that thermostat.
    */
-  readonly #newestEcoCommand = new Map<string, boolean>()
+  readonly #newestEcoCommand = new Map<string, { readonly ecoOn: boolean, readonly request: number }>()
+  /** Number of the last HomeKit request that changed something, see {@link currentRequest}. */
+  #requestNumber = 0
+  #isRequestOpen = false
 
   readonly #observe = new ObserveState((cap) => {
     this.#log.warn(
@@ -344,10 +348,43 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
     this.#holdAccessory(accessory)
   }
 
-  /** Whether readings that came from a feed still describe the house. */
-  isFeedLive(source: ReadingSource): boolean {
-    const status = this.#transport?.status
-    return (source === 'rest' ? status?.isRestDataCurrent : status?.isObserveDataCurrent) ?? false
+  /** Whether what a feed has said about a device still describes it. */
+  isFeedLive(source: ReadingSource, deviceId: string): boolean {
+    const transport = this.#transport
+    if (!transport) {
+      return false
+    }
+    return source === 'rest'
+      ? transport.status.isRestDataCurrent
+      : transport.isObserveCurrent(toResourceId(deviceId))
+  }
+
+  /** Whether Nest vouches for every thermostat that the house Eco switch sums up. */
+  isHouseEcoLive(): boolean {
+    return this.#transport !== null
+      && this.#observedThermostatIds().every((deviceId) => this.isFeedLive('observe', deviceId))
+  }
+
+  /** Thermostats that Observe reports. REST-only ones never get an Eco trait. */
+  #observedThermostatIds(): string[] {
+    return [...this.#lastInventory?.thermostats.values() ?? []]
+      .filter((device) => device.identity.sources.observe)
+      .map((device) => device.identity.id)
+  }
+
+  /**
+   * Number of the HomeKit request that is being handled.
+   *
+   * HAP starts every change of one request in the same tick, so the changes of
+   * a scene share a number and none of them is newer than the others.
+   */
+  currentRequest(): number {
+    if (!this.#isRequestOpen) {
+      this.#isRequestOpen = true
+      this.#requestNumber++
+      setImmediate(() => { this.#isRequestOpen = false })
+    }
+    return this.#requestNumber
   }
 
   async #start(): Promise<void> {
@@ -387,6 +424,10 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
       onCircuitOpen: () => diagnostics?.breakerTrip(),
       onRestAlarmFeedChange: () => {
         // Force every Protect to re-evaluate smoke/CO from feed availability.
+        this.#bucketsChanged = true
+        this.#scheduleUpdate()
+      },
+      onReadingCurrencyChange: () => {
         this.#bucketsChanged = true
         this.#scheduleUpdate()
       },
@@ -809,7 +850,7 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
       buckets: this.#buckets,
       ignoredDeviceIds: this.#config.ignoredDeviceIds,
       restAlarmFeedAvailable: isFeedAvailable,
-      isFeedCurrent: { observe: this.isFeedLive('observe'), rest: this.isFeedLive('rest') },
+      isFeedLive: (source, deviceId) => this.isFeedLive(source, deviceId),
     })
     this.#lastInventory = inventory
 
@@ -1003,17 +1044,15 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
    * HomeKit presentation without guessing at HVAC writes. The accessory logs
    * the user-facing success / ignore line.
    *
+   * @param request The HomeKit request the change came with, from
+   *   {@link currentRequest}.
    * @returns The write that was sent, or `null` when control is off.
    */
   async applyThermostatWrite(
     deviceId: string,
     state: ThermostatState,
-    patch: Partial<{
-      mode: HvacMode
-      targetTemperatureC: number
-      targetTemperatureLowC: number
-      targetTemperatureHighC: number
-    }>,
+    patch: SetpointPatch,
+    request: number,
   ): Promise<ThermostatSetpointWrite | null> {
     if (!this.#config?.allowThermostatControl) {
       return null
@@ -1024,7 +1063,17 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
       throw new ConfigurationError('Nest transport is not running')
     }
 
-    const write = buildThermostatSetpointWrite(toResourceId(deviceId), state, patch)
+    // A manual change ends Eco. An older "Eco on" can still be on its way, and
+    // then Nest does not report Eco yet. One from the same request is a scene
+    // that asks for both, so Eco stays.
+    const eco = this.#newestEcoCommand.get(deviceId)
+    const isNewer = eco === undefined || request > eco.request
+    const isEcoActive = eco?.ecoOn ? isNewer : state.isEcoActive
+    if (isNewer) {
+      this.#newestEcoCommand.set(deviceId, { ecoOn: false, request })
+    }
+
+    const write = buildThermostatSetpointWrite(toResourceId(deviceId), { ...state, isEcoActive }, patch)
     await transport.updateThermostatSettings(write)
     return write
   }
@@ -1044,7 +1093,7 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
       throw new ConfigurationError('Nest transport is not running')
     }
 
-    this.#newestEcoCommand.set(deviceId, ecoOn)
+    this.#newestEcoCommand.set(deviceId, { ecoOn, request: this.currentRequest() })
     await transport.updateEcoMode(toResourceId(deviceId), ecoOn)
     return true
   }
@@ -1088,8 +1137,9 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
     if (!this.#hasSettledObserveSnapshot && thermostats.length < known.length) {
       throw new Error('Nest has not listed every thermostat yet')
     }
+    const request = this.currentRequest()
     for (const deviceId of deviceIds) {
-      this.#newestEcoCommand.set(deviceId, ecoOn)
+      this.#newestEcoCommand.set(deviceId, { ecoOn, request })
     }
 
     // Bounded fan-out: these are unguarded writes to a private Nest gateway.
@@ -1098,7 +1148,7 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
       const batch = deviceIds.slice(index, index + ECO_WRITE_CONCURRENCY)
       results.push(...await Promise.allSettled(
         batch.map(async (deviceId) => {
-          if (this.#newestEcoCommand.get(deviceId) !== ecoOn) {
+          if (this.#newestEcoCommand.get(deviceId)?.ecoOn !== ecoOn) {
             throw new WriteReplacedError()
           }
           await transport.updateEcoMode(toResourceId(deviceId), ecoOn)
@@ -1217,8 +1267,9 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
 
     const known = new Set(listDevices(inventory).map((device) => device.identity.id))
 
-    for (const deviceId of [...this.#handlers.keys()]) {
+    for (const [deviceId, handler] of this.#handlers) {
       if (!known.has(deviceId)) {
+        handler.dispose()
         this.#handlers.delete(deviceId)
       }
     }
@@ -1263,8 +1314,9 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
    * are left out because they never get an Eco trait. Off when there is no
    * Observe thermostat or any observed one reports Eco off. Until the Observe
    * snapshot settles and every observed thermostat has reported Eco, the
-   * switch keeps its value and a read answers "No Response". Turning it on/off
-   * writes Eco to each thermostat (requires `allowThermostatControl`).
+   * switch keeps its value and a read answers "No Response". The same goes for
+   * a thermostat whose report is from before an outage. Turning it on/off writes
+   * Eco to each thermostat (requires `allowThermostatControl`).
    */
   #syncGlobalEco(inventory: DeviceInventory): void {
     if (!this.#config?.exposeGlobalEcoSwitch) {
@@ -1275,8 +1327,6 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
       return
     }
 
-    const thermostats = listDevices(inventory).filter((device) => isDeviceOfKind(device, 'thermostat'))
-
     if (!this.#globalEco) {
       this.#publishGlobalEco()
     }
@@ -1284,14 +1334,15 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
     // house switch for the life of the process. Until Observe has settled, and
     // while any Observe thermostat has not reported Eco, the aggregate is
     // unknown rather than Off, so the switch keeps what it shows.
-    const observed = thermostats.filter((device) => device.identity.sources.observe)
+    const ecoStates = this.#observedThermostatIds()
+      .map((deviceId) => inventory.thermostats.get(deviceId)?.state.isEcoActive)
     const isAggregateUnknown = !this.#hasSettledObserveSnapshot
-      || observed.some((device) => device.state.isEcoActive === undefined)
+      || !this.isHouseEcoLive()
+      || ecoStates.includes(undefined)
     if (isAggregateUnknown) {
       return
     }
-    const allEco = observed.length > 0
-      && observed.every((device) => device.state.isEcoActive === true)
+    const allEco = ecoStates.length > 0 && ecoStates.every((isEcoActive) => isEcoActive === true)
     this.#globalEco?.updateAllEco(allEco)
   }
 

@@ -56,6 +56,14 @@ export interface NestTransportOptions {
      */
     onRestAlarmFeedChange?: (available: boolean) => void;
     /**
+     * Called when readings of some device stop being current, or are again.
+     *
+     * A device that both feeds report is read from the one that is up, and the
+     * platform makes that choice when it syncs. On a quiet house nothing else
+     * causes a sync at that moment.
+     */
+    onReadingCurrencyChange?: () => void;
+    /**
      * Optional metrics hooks for the opt-in diagnostics collector.
      * All callbacks are fire-and-forget; failures must not reach the loops.
      */
@@ -116,11 +124,6 @@ export interface TransportStatus {
      */
     readonly isRestAlarmFeedAvailable: boolean;
     /**
-     * Whether readings that came from Observe may be shown as current. Decided by
-     * {@link ObserveFeedClock}.
-     */
-    readonly isObserveDataCurrent: boolean;
-    /**
      * Whether readings other than Protect alarms that came from REST may be shown
      * as current. Looser than {@link isRestAlarmFeedAvailable}: an alarm that may
      * be stale is marked at once, a temperature is not worth a flapping tile.
@@ -144,6 +147,11 @@ export declare class NestTransport {
     #private;
     constructor(options: NestTransportOptions);
     get status(): TransportStatus;
+    /**
+     * Whether what Observe has said about a device may be shown as current.
+     * Decided by {@link ObserveFeedClock}.
+     */
+    isObserveCurrent(resourceId: string): boolean;
     /**
      * Authenticate and take the first full read of the account.
      *

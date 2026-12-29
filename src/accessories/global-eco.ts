@@ -141,7 +141,7 @@ export class GlobalEcoAccessory {
       {
         // The position from before a restart, and one Nest never confirmed, are
         // not readings. `shown` keeps them only as a value to start from.
-        isCurrent: () => this.#platform.isFeedLive('observe')
+        isCurrent: () => this.#platform.isHouseEcoLive()
           && (this.#state.pending !== null || this.#state.nestAllEco !== undefined),
         unavailable: () => {
           const { HAPStatus, HapStatusError } = this.#platform.api.hap

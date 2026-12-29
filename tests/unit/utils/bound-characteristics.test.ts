@@ -90,6 +90,39 @@ describe('CharacteristicBinder', () => {
     expect(service.getCharacteristic(Characteristic.CurrentTemperature).value).toBe(20)
   })
 
+  it('sends an unchanged value only to phones whose last read failed', async () => {
+    // HAP drops an equal value, so without this the tile keeps showing
+    // "No Response" after the connection is back.
+    const { service, binder } = setup()
+    let isCurrent = true
+    const characteristic = binder.bind(service as never, Characteristic.CurrentTemperature as never, () => 20, {
+      isCurrent: () => isCurrent,
+      unavailable: (): never => {
+        throw Object.assign(new Error('status'), { hapStatus: -70402 })
+      },
+    })
+    binder.refresh()
+    const events: unknown[] = []
+    characteristic.on('change', ({ reason, newValue }) => {
+      if (String(reason) === 'event') {
+        events.push(newValue)
+      }
+    })
+
+    isCurrent = false
+    binder.refresh()
+    isCurrent = true
+    binder.refresh()
+    expect(events).toEqual([])
+
+    isCurrent = false
+    await expect(characteristic.handleGetRequest()).rejects.toBeDefined()
+    isCurrent = true
+    binder.refresh()
+    binder.refresh()
+    expect(events).toEqual([20])
+  })
+
   it('rethrows a HomeKit status error from a missing read', async () => {
     const { service, binder } = setup()
     const characteristic = binder.bind(

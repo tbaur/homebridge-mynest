@@ -85,6 +85,10 @@ class NestTransport {
     #hasRestLoopStarted = false;
     #alarmFeed = new alarm_feed_1.AlarmFeedClock();
     #observeFeed = new observe_feed_1.ObserveFeedClock();
+    /** Fires when readings from either feed stop being current. */
+    #readingsExpiryTimer = null;
+    /** A renewal that failed while the token still works is not tried again before this. */
+    #nextRenewalAt = 0;
     /** Writes in progress, so a newer one can end those it contradicts. */
     #activeWrites = new Set();
     #wasRestAlarmFeedAvailable = false;
@@ -144,7 +148,6 @@ class NestTransport {
             lastObserveFrameAgeSec,
             lastRestSuccessAgeSec,
             isRestAlarmFeedAvailable: this.#computeRestAlarmFeedAvailable(),
-            isObserveDataCurrent: !this.#isStopped && this.#observeFeed.isCurrent(Date.now()),
             isRestDataCurrent: this.#isRestDataCurrent(),
             isDecodeDegraded: this.#isDecodeDegraded,
             circuitBreaker: {
@@ -152,6 +155,13 @@ class NestTransport {
                 observe: this.#observeBreaker.getStatus(),
             },
         };
+    }
+    /**
+     * Whether what Observe has said about a device may be shown as current.
+     * Decided by {@link ObserveFeedClock}.
+     */
+    isObserveCurrent(resourceId) {
+        return !this.#isStopped && this.#observeFeed.isCurrent(resourceId, Date.now());
     }
     /** Whether cached REST topaz may still be treated as a live Protect alarm feed. */
     #computeRestAlarmFeedAvailable() {
@@ -162,15 +172,43 @@ class NestTransport {
             isBreakerClosed: this.#restBreaker.state === circuit_breaker_1.CircuitState.CLOSED,
         });
     }
-    #isRestDataCurrent() {
+    /** The first instant at which REST readings are not current. `null` before Nest has answered. */
+    #restReadingsExpireAt() {
         const { lastAnsweredAt } = this.#alarmFeed;
-        return !this.#isStopped
-            && lastAnsweredAt !== null
-            && Date.now() - lastAnsweredAt <= settings_1.REST_RESPONSE_STALE_MS + settings_1.FEED_LOSS_GRACE_MS;
+        return lastAnsweredAt === null
+            ? null
+            : lastAnsweredAt + settings_1.REST_RESPONSE_STALE_MS + settings_1.FEED_LOSS_GRACE_MS + 1;
+    }
+    #isRestDataCurrent() {
+        const expiresAt = this.#restReadingsExpireAt();
+        return !this.#isStopped && expiresAt !== null && Date.now() < expiresAt;
+    }
+    /** Report the next moment at which readings from either feed stop being current. */
+    #armReadingsExpiryTimer() {
+        this.#clearReadingsExpiryTimer();
+        const now = Date.now();
+        const expiries = [this.#observeFeed.nextExpiryAt(now), this.#restReadingsExpireAt()]
+            .filter((expiresAt) => expiresAt !== null && expiresAt > now);
+        if (this.#isStopped || expiries.length === 0) {
+            return;
+        }
+        this.#readingsExpiryTimer = setTimeout(() => {
+            this.#readingsExpiryTimer = null;
+            this.#options.onReadingCurrencyChange?.();
+            this.#armReadingsExpiryTimer();
+        }, Math.min(...expiries) - now);
+        this.#readingsExpiryTimer.unref?.();
+    }
+    #clearReadingsExpiryTimer() {
+        if (this.#readingsExpiryTimer) {
+            clearTimeout(this.#readingsExpiryTimer);
+            this.#readingsExpiryTimer = null;
+        }
     }
     /** Record a REST read that refreshes Protect alarm state. */
     #recordRestRefresh(refresh) {
         this.#alarmFeed.record(refresh, Date.now());
+        this.#armReadingsExpiryTimer();
         this.#armRestAlarmFeedStaleTimer();
         this.#emitRestAlarmFeedAvailability();
     }
@@ -330,7 +368,9 @@ class NestTransport {
         if (this.#isStopped) {
             throw new errors_1.ConfigurationError(`Nest transport is stopped; ${stoppedMessage}`);
         }
-        const session = await this.#ensureSession();
+        // The loops renew the session ahead of time. A write does not wait for that
+        // while the current token still works, because it can be an "off".
+        const session = this.#unexpiredSession() ?? await this.#ensureSession();
         const started = Date.now();
         const signal = AbortSignal.any([this.#abort.signal, replaced]);
         try {
@@ -391,6 +431,7 @@ class NestTransport {
             this.#observeStartupWarnTimer = null;
         }
         this.#clearRestAlarmFeedStaleTimer();
+        this.#clearReadingsExpiryTimer();
         for (const timer of this.#loopRestartTimers.values()) {
             clearTimeout(timer);
         }
@@ -437,6 +478,9 @@ class NestTransport {
      * that arrives during an in-flight open would otherwise start its own, with
      * up to `MAX_REQUEST_ATTEMPTS` retries behind it. A five-thermostat
      * global Eco press against a stale session was fifteen session opens.
+     *
+     * Renewal starts well before the token expires. When it fails for a reason
+     * that can pass, the current session is used for as long as its token works.
      */
     async #ensureSession() {
         if (this.#session && !this.#isSessionStale(this.#session)) {
@@ -449,21 +493,36 @@ class NestTransport {
                 this.#session = session;
                 return session;
             }
+            catch (error) {
+                const current = this.#unexpiredSession();
+                if (current === null || this.#isStopped || (0, errors_1.isFatalTransportError)(error)) {
+                    throw error;
+                }
+                this.#nextRenewalAt = Date.now() + settings_1.SESSION_RENEWAL_RETRY_MS;
+                this.#options.log.warn(`Could not renew the Nest session, using the current one: ${(0, sanitizers_1.sanitizeError)(error)}`);
+                return current;
+            }
             finally {
                 this.#sessionRefresh = null;
             }
         })();
         return this.#sessionRefresh;
     }
+    #unexpiredSession() {
+        return this.#session && Date.now() < this.#session.expiresAt ? this.#session : null;
+    }
     /**
      * Whether a session's token is within the renewal margin of its expiry.
      *
      * The margin is capped at half the token's lifetime, so a token issued with
-     * less than the full margin left is still used before it is renewed.
+     * less than the full margin left is still used before it is renewed. After a
+     * renewal has failed, the next one waits a little, so a failing sign-in does
+     * not hold up every REST cycle.
      */
     #isSessionStale(session) {
         const margin = Math.min(settings_1.SESSION_EXPIRY_MARGIN_MS, (session.expiresAt - session.openedAt) / 2);
-        return Date.now() >= session.expiresAt - margin;
+        const renewAt = Math.max(session.expiresAt - margin, this.#nextRenewalAt);
+        return Date.now() >= Math.min(renewAt, session.expiresAt);
     }
     /** Remember which session a failed request was sent with. */
     #noteRequestSession(error, session) {
@@ -626,8 +685,7 @@ class NestTransport {
                     signal: this.#abort.signal,
                     onFrame: (frame) => this.#handleObserveFrame(frame),
                 }), { isFailure: errors_1.isCircuitBreakerFailure });
-                this.#observeSessionOpen = false;
-                this.#observeFeed.noteSessionEnd(Date.now());
+                this.#noteObserveSessionEnd();
                 if (result.reason === 'aborted') {
                     return;
                 }
@@ -648,8 +706,7 @@ class NestTransport {
                 this.#options.log.debug(`Observe stream ended (${result.reason}) after ${result.frameCount} frame(s) in ${Math.round(result.durationMs / 1000)}s${detail}`);
             }
             catch (error) {
-                this.#observeSessionOpen = false;
-                this.#observeFeed.noteSessionEnd(Date.now());
+                this.#noteObserveSessionEnd();
                 if (this.#isStopped) {
                     return;
                 }
@@ -677,6 +734,11 @@ class NestTransport {
                 return;
             }
         }
+    }
+    #noteObserveSessionEnd() {
+        this.#observeSessionOpen = false;
+        this.#observeFeed.noteSessionEnd(Date.now());
+        this.#armReadingsExpiryTimer();
     }
     /**
      * Track how many recent frames failed to parse, and say so if most of them do.
@@ -749,12 +811,19 @@ class NestTransport {
         }
         // Observe sends device traits only on change, so a quiet house can go a
         // long time without one. This counts them only to judge a session productive.
-        if (traits.some((trait) => trait.resourceId.startsWith(classify_1.OBSERVE_DEVICE_PREFIX))) {
+        const deviceTraits = traits.filter((trait) => trait.resourceId.startsWith(classify_1.OBSERVE_DEVICE_PREFIX));
+        if (deviceTraits.length > 0) {
             this.#decodedDeviceTraitsThisSession++;
-            this.#observeFeed.noteDeviceData();
+        }
+        const isDeviceBack = deviceTraits.some((trait) => !this.isObserveCurrent(trait.resourceId));
+        for (const trait of deviceTraits) {
+            this.#observeFeed.noteDeviceData(trait.resourceId);
         }
         if (traits.length > 0) {
             this.#options.onTraits(traits);
+        }
+        if (isDeviceBack) {
+            this.#options.onReadingCurrencyChange?.();
         }
     }
     /**

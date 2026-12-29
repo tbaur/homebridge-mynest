@@ -67,7 +67,6 @@ const DEFAULT_STATUS: TransportStatus = {
   lastObserveFrameAgeSec: null,
   lastRestSuccessAgeSec: 0,
   isRestAlarmFeedAvailable: true,
-  isObserveDataCurrent: true,
   isRestDataCurrent: true,
   isDecodeDegraded: false,
   circuitBreaker: {
@@ -121,7 +120,6 @@ jest.mock('../../src/api/transport', () => {
           lastObserveFrameAgeSec: null,
           lastRestSuccessAgeSec: 0,
           isRestAlarmFeedAvailable: true,
-          isObserveDataCurrent: true,
           isRestDataCurrent: true,
           isDecodeDegraded: false,
           circuitBreaker: {
@@ -155,6 +153,10 @@ jest.mock('../../src/api/transport', () => {
 
     stop(): void {
       harness.stop()
+    }
+
+    isObserveCurrent(): boolean {
+      return true
     }
 
     updateThermostatSettings(write: unknown): Promise<void> {
@@ -321,6 +323,7 @@ describe('MyNestPlatform', () => {
       THERMOSTAT_ID,
       { mode: 'heat', targetTemperatureC: 21, targetTemperatureLowC: 21, targetTemperatureHighC: 26 },
       { targetTemperatureC: 22 },
+      platform.currentRequest(),
     )
 
     expect(write).toBeNull()
@@ -333,6 +336,7 @@ describe('MyNestPlatform', () => {
       THERMOSTAT_ID,
       { mode: 'heat', targetTemperatureC: 21, targetTemperatureLowC: 21, targetTemperatureHighC: 26 },
       { targetTemperatureC: 22 },
+      platform.currentRequest(),
     )
 
     expect(write).toEqual(expect.objectContaining({

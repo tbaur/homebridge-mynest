@@ -13,7 +13,7 @@
  * loses devices, so the registry unions them and records which one supplied
  * each device.
  */
-import type { DeviceInventory, FeedCurrency, NestDevice } from '../types/device';
+import type { DeviceInventory, NestDevice, ReadingSource } from '../types/device';
 import type { BucketMap } from '../types/nest';
 import type { ObserveState } from './observe-state';
 export interface BuildInventoryOptions {
@@ -28,10 +28,10 @@ export interface BuildInventoryOptions {
      */
     restAlarmFeedAvailable?: boolean;
     /**
-     * Which feeds' other readings are current. A device both feeds report is then
-     * read from the current one. Defaults to both.
+     * Whether a feed's other readings of a device are current. A device both
+     * feeds report is then read from the current one. Defaults to both.
      */
-    isFeedCurrent?: FeedCurrency;
+    isFeedLive?: (source: ReadingSource, deviceId: string) => boolean;
 }
 /**
  * Merge both transports into the device list the platform publishes.

@@ -211,6 +211,68 @@ describe('ProtectAccessory', () => {
     })
   })
 
+  describe('an alarm that was raised', () => {
+    const { SMOKE_DETECTED, SMOKE_NOT_DETECTED } = Characteristic.SmokeDetected
+    const { CO_LEVELS_ABNORMAL, CO_LEVELS_NORMAL } = Characteristic.CarbonMonoxideDetected
+    const raised: ProtectState = { ...clear, smoke: 'emergency', carbonMonoxide: 'warning' }
+
+    /** What a read gets, and what the accessory list says, which turns a failed read into a clear. */
+    async function readAlarms(accessory: PlatformAccessory): Promise<unknown[]> {
+      const alarms = [
+        [Service.SmokeSensor, Characteristic.SmokeDetected],
+        [Service.CarbonMonoxideSensor, Characteristic.CarbonMonoxideDetected],
+      ] as const
+      const answers: unknown[] = []
+      for (const [index, [service, type]] of alarms.entries()) {
+        const characteristic = accessory.getService(service as never)!.getCharacteristic(type as never)
+        characteristic.iid = index + 1
+        answers.push(await characteristic.handleGetRequest(), (await characteristic.toHAP(undefined as never, true)).value)
+      }
+      return answers
+    }
+
+    it('ends when a live feed reports a clear, also for a Protect that is offline', async () => {
+      const { accessory, handler, device, read } = build(raised)
+      const sent: unknown[] = []
+      accessory.getService(Service.SmokeSensor)!.getCharacteristic(Characteristic.SmokeDetected)
+        .on('change', ({ newValue }) => sent.push(newValue))
+
+      handler.update({ ...device, state: { ...clear, isOnline: false } })
+
+      expect(sent).toEqual([SMOKE_NOT_DETECTED])
+      expect(read(Service.CarbonMonoxideSensor, Characteristic.CarbonMonoxideDetected)).toBe(CO_LEVELS_NORMAL)
+      expect(read(Service.SmokeSensor, Characteristic.StatusActive)).toBe(false)
+      expect(read(Service.SmokeSensor, Characteristic.StatusFault)).toBe(Characteristic.StatusFault.GENERAL_FAULT)
+      // From here on it is an ordinary clear, and nobody can vouch for that one.
+      await expect(request(accessory, Service.SmokeSensor, Characteristic.SmokeDetected)).rejects.toBe(-70402)
+    })
+
+    it.each([
+      ['the feed is down', { ...raised }, false],
+      ['a clear came over a feed that is down', { ...clear }, false],
+      ['the numbers are missing', { ...clear, smoke: undefined, carbonMonoxide: undefined }, true],
+      ['the Protect is offline and the numbers are missing', { ...clear, isOnline: false, smoke: undefined, carbonMonoxide: undefined }, true],
+    ] as const)('stays raised while %s', async (_label, state, isFeedLive) => {
+      const { accessory, handler, device, platform } = build(raised)
+      jest.mocked(platform.isFeedLive).mockReturnValue(isFeedLive)
+
+      handler.update({ ...device, state })
+
+      await expect(readAlarms(accessory)).resolves
+        .toEqual([SMOKE_DETECTED, SMOKE_DETECTED, CO_LEVELS_ABNORMAL, CO_LEVELS_ABNORMAL])
+    })
+
+    it('stays raised when Nest stops reporting the Protect', async () => {
+      const { accessory, handler, device } = build(raised)
+      handler.update({ ...device, state: raised })
+
+      handler.markUnreported()
+
+      await expect(readAlarms(accessory)).resolves
+        .toEqual([SMOKE_DETECTED, SMOKE_DETECTED, CO_LEVELS_ABNORMAL, CO_LEVELS_ABNORMAL])
+    })
+  })
+
   it('keeps a cached smoke detection when Nest later omits the number', async () => {
     const { accessory, handler, device } = build({
       ...clear,

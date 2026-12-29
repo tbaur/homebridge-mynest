@@ -34,9 +34,19 @@ export interface ThermostatSetpointWrite {
     /**
      * When true, also clear Nest Eco (`eco_mode_state` → OFF) in the same
      * BatchUpdateState. Manual HomeKit changes should leave Eco like the Nest app.
+     * Also set when Eco is unknown, because in Eco Nest ignores the setpoint.
      */
     readonly clearEco: boolean;
 }
+/** What HomeKit asked to change. Everything left out stays as it is. */
+export type SetpointPatch = Partial<{
+    mode: HvacMode;
+    targetTemperatureC: number;
+    targetTemperatureLowC: number;
+    targetTemperatureHighC: number;
+}>;
+/** Whether Nest has reported every setpoint that a mode runs on. */
+export declare function isSetpointReported(state: ThermostatState, mode: Exclude<HvacMode, 'off'>): boolean;
 /**
  * Merge a HomeKit-driven patch onto the last Nest thermostat state.
  *
@@ -48,12 +58,7 @@ export interface ThermostatSetpointWrite {
  * did not ask for is worse than moving a bound they were not looking at, and
  * the Home app shows their requested number either way.
  */
-export declare function buildThermostatSetpointWrite(resourceId: string, state: ThermostatState, patch: Partial<{
-    mode: HvacMode;
-    targetTemperatureC: number;
-    targetTemperatureLowC: number;
-    targetTemperatureHighC: number;
-}>): ThermostatSetpointWrite;
+export declare function buildThermostatSetpointWrite(resourceId: string, state: ThermostatState, patch: SetpointPatch): ThermostatSetpointWrite;
 /**
  * Nest state as it will be once a sent write lands.
  *
@@ -62,6 +67,15 @@ export declare function buildThermostatSetpointWrite(resourceId: string, state: 
  * or it re-sends the old mode or bound and undoes it.
  */
 export declare function applySentWrite(state: ThermostatState, write: ThermostatSetpointWrite): ThermostatState;
+/**
+ * State as it will be once a HomeKit change lands.
+ *
+ * Eco stays as it is, so that a write built on the result still clears it if
+ * this change never reaches Nest.
+ */
+export declare function applyChange(state: ThermostatState, patch: SetpointPatch): ThermostatState;
+/** Whether a state still has what a change asked for, so that making it again alters nothing. */
+export declare function isChangeIncluded(state: ThermostatState, patch: SetpointPatch): boolean;
 /** Whether Nest's reported state now shows the mode and bounds a write sent. */
 export declare function isSentWriteConfirmed(state: ThermostatState, write: ThermostatSetpointWrite): boolean;
 /**

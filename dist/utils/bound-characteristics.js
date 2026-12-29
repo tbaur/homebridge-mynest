@@ -151,7 +151,7 @@ class CharacteristicBinder {
             if (value === null || value === undefined) {
                 continue;
             }
-            binding.characteristic.updateValue(value);
+            push(binding.characteristic, value);
         }
     }
     /** Number of bound characteristics. Exposed for tests and diagnostics. */
@@ -180,6 +180,21 @@ class CharacteristicBinder {
     }
 }
 exports.CharacteristicBinder = CharacteristicBinder;
+/**
+ * Send a value to HomeKit, also to a phone whose last read failed.
+ *
+ * HAP drops a value that equals the stored one. After a failed read that phone
+ * shows "No Response", so without an event it would keep doing so until it
+ * happens to read again. `statusCode` is non-zero from the failure until the
+ * next good answer.
+ */
+function push(characteristic, value) {
+    const { statusCode, value: previous } = characteristic;
+    characteristic.updateValue(value);
+    if (statusCode !== 0 && previous !== null && characteristic.value === previous) {
+        characteristic.sendEventNotification(previous);
+    }
+}
 /**
  * Homebridge exports HapStatusError as a type only, and the instance's
  * `name` is `Error`. The status code lives on `hapStatus`.
