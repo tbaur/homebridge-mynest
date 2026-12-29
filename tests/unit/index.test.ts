@@ -44,4 +44,13 @@ describe('plugin entry point', () => {
 
     expect(PLATFORM_NAME).toBe(pluginAlias)
   })
+
+  it('declares HAP as its only transport', () => {
+    // The Homebridge UI reads the declared transports as the complete list.
+    const { keywords } = require('../../package.json') as { keywords: string[] }
+
+    expect(keywords).toContain('homebridge-plugin')
+    expect(keywords).toContain('supports-hap')
+    expect(keywords).not.toContain('supports-matter')
+  })
 })
