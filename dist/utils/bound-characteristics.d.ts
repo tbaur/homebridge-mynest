@@ -25,8 +25,12 @@ import type { Characteristic, CharacteristicValue, Service, WithUUID } from 'hom
 import type { Logger } from './logger';
 /** Computes a characteristic's current value from device state. */
 export type CharacteristicReader = () => CharacteristicValue | null | undefined;
-/** Applies a HomeKit-originated write to the device. */
-export type CharacteristicWriter = (value: CharacteristicValue) => Promise<void>;
+/**
+ * Applies a HomeKit-originated write to the device.
+ *
+ * @param phone Tells the phones apart. It is HAP's connection.
+ */
+export type CharacteristicWriter = (value: CharacteristicValue, phone: unknown) => Promise<void>;
 type CharacteristicType = WithUUID<new () => Characteristic>;
 /**
  * Holds every characteristic an accessory publishes, with how to read it.
@@ -90,8 +94,10 @@ export declare class CharacteristicBinder {
      *
      * A throwing reader is logged and skipped so one bad mapping cannot stop the
      * rest of the accessory from updating.
+     *
+     * @param isForced Send every value, also one that HAP has already.
      */
-    refresh(): void;
+    refresh(isForced?: boolean): void;
     /** Number of bound characteristics. Exposed for tests and diagnostics. */
     get size(): number;
 }

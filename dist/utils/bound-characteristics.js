@@ -107,8 +107,8 @@ class CharacteristicBinder {
             }
         });
         if (options.write) {
-            characteristic.onSet(async (value) => {
-                await options.write(value);
+            characteristic.onSet(async (value, _context, phone) => {
+                await options.write(value, phone);
             });
         }
         this.#bindings.push({ characteristic, service, read, name, isCurrent: options.isCurrent });
@@ -134,8 +134,10 @@ class CharacteristicBinder {
      *
      * A throwing reader is logged and skipped so one bad mapping cannot stop the
      * rest of the accessory from updating.
+     *
+     * @param isForced Send every value, also one that HAP has already.
      */
-    refresh() {
+    refresh(isForced = false) {
         for (const binding of this.#bindings) {
             let value;
             try {
@@ -151,7 +153,7 @@ class CharacteristicBinder {
             if (value === null || value === undefined) {
                 continue;
             }
-            push(binding.characteristic, value);
+            push(binding.characteristic, value, isForced);
         }
     }
     /** Number of bound characteristics. Exposed for tests and diagnostics. */
@@ -188,10 +190,10 @@ exports.CharacteristicBinder = CharacteristicBinder;
  * happens to read again. `statusCode` is non-zero from the failure until the
  * next good answer.
  */
-function push(characteristic, value) {
+function push(characteristic, value, isForced) {
     const { statusCode, value: previous } = characteristic;
     characteristic.updateValue(value);
-    if (statusCode !== 0 && previous !== null && characteristic.value === previous) {
+    if ((isForced || statusCode !== 0) && previous !== null && characteristic.value === previous) {
         characteristic.sendEventNotification(previous);
     }
 }

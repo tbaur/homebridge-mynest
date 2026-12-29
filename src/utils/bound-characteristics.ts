@@ -28,8 +28,12 @@ import type { Logger } from './logger'
 /** Computes a characteristic's current value from device state. */
 export type CharacteristicReader = () => CharacteristicValue | null | undefined
 
-/** Applies a HomeKit-originated write to the device. */
-export type CharacteristicWriter = (value: CharacteristicValue) => Promise<void>
+/**
+ * Applies a HomeKit-originated write to the device.
+ *
+ * @param phone Tells the phones apart. It is HAP's connection.
+ */
+export type CharacteristicWriter = (value: CharacteristicValue, phone: unknown) => Promise<void>
 
 type CharacteristicType = WithUUID<new () => Characteristic>
 
@@ -154,8 +158,8 @@ export class CharacteristicBinder {
     })
 
     if (options.write) {
-      characteristic.onSet(async (value) => {
-        await options.write!(value)
+      characteristic.onSet(async (value, _context, phone) => {
+        await options.write!(value, phone)
       })
     }
 
@@ -184,8 +188,10 @@ export class CharacteristicBinder {
    *
    * A throwing reader is logged and skipped so one bad mapping cannot stop the
    * rest of the accessory from updating.
+   *
+   * @param isForced Send every value, also one that HAP has already.
    */
-  refresh(): void {
+  refresh(isForced = false): void {
     for (const binding of this.#bindings) {
       let value: CharacteristicValue | null | undefined
 
@@ -203,7 +209,7 @@ export class CharacteristicBinder {
         continue
       }
 
-      push(binding.characteristic, value)
+      push(binding.characteristic, value, isForced)
     }
   }
 
@@ -241,10 +247,10 @@ export class CharacteristicBinder {
  * happens to read again. `statusCode` is non-zero from the failure until the
  * next good answer.
  */
-function push(characteristic: Characteristic, value: CharacteristicValue): void {
+function push(characteristic: Characteristic, value: CharacteristicValue, isForced: boolean): void {
   const { statusCode, value: previous } = characteristic
   characteristic.updateValue(value)
-  if (statusCode !== 0 && previous !== null && characteristic.value === previous) {
+  if ((isForced || statusCode !== 0) && previous !== null && characteristic.value === previous) {
     characteristic.sendEventNotification(previous)
   }
 }

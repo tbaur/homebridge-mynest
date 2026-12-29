@@ -620,11 +620,11 @@ describe('MyNestPlatform lifecycle', () => {
             sent.push(`${resourceId} ${ecoOn ? 'on' : 'off'}`)
             return new Promise<void>((resolve) => { waiting.push(resolve) })
           })
-        const ids = ['THERM01', 'THERM02', 'THERM03', 'THERM04']
+        const ids = ['THERM01', 'THERM02', 'THERM03', 'THERM04', 'THERM05']
         const ecoSwitch = cachedEcoSwitch(false)
         await launch([ecoSwitch], CONTROL)
         observeBurst(ids.flatMap((id) => [...ecoTraits(id, 'OFF')]), 1)
-        const single = api.registered.find((accessory) => deviceIds([accessory])[0] === 'THERM03')!
+        const single = api.registered.find((accessory) => deviceIds([accessory])[0] === 'THERM04')!
 
         const settleAll = async (): Promise<void> => {
           for (let round = 0; round < 20; round++) {
@@ -638,8 +638,8 @@ describe('MyNestPlatform lifecycle', () => {
         await jest.advanceTimersByTimeAsync(1)
         await settleAll()
 
-        // The house command reaches THERM03 last, after the user set it Off.
-        expect(sent.filter((line) => line.startsWith('DEVICE_THERM03'))).toEqual(['DEVICE_THERM03 off'])
+        // The house command has not reached THERM04 when the user sets it Off.
+        expect(sent.filter((line) => line.startsWith('DEVICE_THERM04'))).toEqual(['DEVICE_THERM04 off'])
         await expect(one).resolves.toBeUndefined()
         expect(await house).toBe(NO_RESPONSE)
 
@@ -671,9 +671,9 @@ describe('MyNestPlatform lifecycle', () => {
 
     describe('and a temperature change', () => {
       const CONTROL = { allowThermostatControl: true, exposeGlobalEcoSwitch: true }
-      const ids = ['THERM01', 'THERM02', 'THERM03']
+      const ids = ['THERM01', 'THERM02', 'THERM03', 'THERM04']
 
-      /** Launch with three thermostats. The last one is not in the first batch of a house command. */
+      /** Launch with four thermostats. The last one is not in the first batch of a house command. */
       async function launchHouse(eco: 'ON' | 'OFF') {
         const sent: string[] = []
         const waiting: Array<() => void> = []
@@ -690,8 +690,8 @@ describe('MyNestPlatform lifecycle', () => {
           })
         const ecoSwitch = cachedEcoSwitch(false)
         await launch([ecoSwitch], CONTROL)
-        observeBurst(ids.flatMap((id) => [...ecoTraits(id, id === 'THERM03' ? eco : 'OFF')]), 1)
-        const target = api.registered.find((accessory) => deviceIds([accessory])[0] === 'THERM03')!
+        observeBurst(ids.flatMap((id) => [...ecoTraits(id, id === 'THERM04' ? eco : 'OFF')]), 1)
+        const target = api.registered.find((accessory) => deviceIds([accessory])[0] === 'THERM04')!
           .getService(api.hap.Service.Thermostat)!
           .getCharacteristic(api.hap.Characteristic.TargetTemperature)
         const settle = async (): Promise<void> => {
@@ -713,8 +713,8 @@ describe('MyNestPlatform lifecycle', () => {
         await settle()
 
         await expect(change).resolves.toBeUndefined()
-        expect(sent.filter((line) => line.startsWith('DEVICE_THERM03')))
-          .toEqual(['DEVICE_THERM03 temperature + eco off'])
+        expect(sent.filter((line) => line.startsWith('DEVICE_THERM04')))
+          .toEqual(['DEVICE_THERM04 temperature + eco off'])
         expect(await house).toBe(NO_RESPONSE)
       })
 
@@ -727,8 +727,8 @@ describe('MyNestPlatform lifecycle', () => {
         await settle()
 
         await expect(Promise.all([house, change])).resolves.toBeDefined()
-        expect(sent.filter((line) => line.startsWith('DEVICE_THERM03')))
-          .toEqual(['DEVICE_THERM03 temperature', 'DEVICE_THERM03 eco on'])
+        expect(sent.filter((line) => line.startsWith('DEVICE_THERM04')))
+          .toEqual(['DEVICE_THERM04 temperature', 'DEVICE_THERM04 eco on'])
       })
     })
 

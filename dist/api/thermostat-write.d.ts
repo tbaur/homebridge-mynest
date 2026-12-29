@@ -102,6 +102,8 @@ export declare function hasOtherSetpoints(state: ThermostatState, before: Thermo
  * @param state The state that the write was built on.
  */
 export declare function readSentSetpoints(state: ThermostatState, change: ThermostatChange, write: ThermostatSetpointWrite): ThermostatChange;
+/** Whether Nest reports all that a change asks for, so that making it again alters nothing. */
+export declare function isChangeReported(state: ThermostatState, change: ThermostatChange): boolean;
 /**
  * Whether Nest has reported everything of a change that a mode runs on.
  *

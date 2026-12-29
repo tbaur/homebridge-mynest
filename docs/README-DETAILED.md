@@ -112,6 +112,8 @@ It clears on its own when Nest reports again. Nest takes the mode and the setpoi
 
 Changes to a thermostat reach Nest in the order in which they were made. Those that come while one is on its way go out together, so dragging a slider does not queue up every step. A change waits at most four seconds for an older one that hangs, and Off does not wait at all. The plugin then ends the older one and sends both together. Switching Eco on never cancels an Off that is still on its way. A temperature change or an Off that comes right after "Eco on" does replace it, and HomeKit is told that the Eco change failed.
 
+Nest can still finish a change that the plugin ended. So the plugin sends the newer one once more four seconds later. If you press Off in HomeKit while a change is on its way, and somebody turns the thermostat on by hand within those four seconds, it goes off again.
+
 A mode, setpoint or Eco change that Nest accepts is shown at once. If Nest does not report it back within a minute, the plugin logs that and goes back to what Nest reports.
 
 ## How it works

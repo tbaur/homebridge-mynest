@@ -39,7 +39,10 @@ export declare class ThermostatAccessory extends NestAccessory<ThermostatState> 
      * @param pace For a command to the whole house. A request that also holds a
      *   change of this thermostat alone does not have to keep it.
      */
-    change(patch: ThermostatPatch, pace?: WritePace): Promise<void>;
+    change(patch: ThermostatPatch, { pace, phone }?: {
+        pace?: WritePace;
+        phone?: unknown;
+    }): Promise<void>;
     update(device: NestDevice): void;
     dispose(): void;
     protected describeState(): string;

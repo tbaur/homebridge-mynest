@@ -239,7 +239,7 @@ describe('CharacteristicBinder', () => {
     binder.bind(service as never, Characteristic.TargetTemperature as never, () => 20, { write })
     await service.getCharacteristic(Characteristic.TargetTemperature).handleSetRequest(24)
 
-    expect(write).toHaveBeenCalledWith(24)
+    expect(write).toHaveBeenCalledWith(24, undefined)
   })
 
   it('counts every binding it holds', () => {

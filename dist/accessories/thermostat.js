@@ -57,7 +57,18 @@ class ThermostatAccessory extends base_1.NestAccessory {
     #lastEco = undefined;
     /** The HomeKit request that is being read. Closes at the end of this tick. */
     #openRequest = null;
-    #queue = new thermostat_queue_1.ThermostatQueue((change, signal) => this.#send(change, signal), (change, failure) => this.#noteAnswered(change, failure));
+    #queue = new thermostat_queue_1.ThermostatQueue({
+        send: (change, signal) => this.#send(change, signal),
+        onAnswered: (change, failure) => this.#noteAnswered(change, failure),
+        readRepeatable: (change) => this.#readRepeatable(change),
+    });
+    /** What Nest reported when the last write went out. `null` when an older one was not reported by then. */
+    #sentFrom = null;
+    /** The phone that made the last change. */
+    #phone;
+    #answeredAtMs = 0;
+    /** Two phones changed this thermostat at the same time, and not all of them know the outcome. */
+    #isContested = false;
     #unconfirmedChange = null;
     /** Last Eco position Nest accepted but has not echoed through Observe yet. */
     #unconfirmedEco = null;
@@ -91,34 +102,34 @@ class ThermostatAccessory extends base_1.NestAccessory {
         // cool-only unit publishes [OFF, COOL], and HAP rejects (and warns about) a
         // value outside validValues.
         this.#bindRequired(Characteristic.TargetHeatingCoolingState, (state) => this.#targetHeatingCoolingState(state), Characteristic.TargetHeatingCoolingState.OFF, {
-            write: async (value) => {
-                await this.#write({ mode: this.#modeFromHomeKit(value) });
+            write: async (value, phone) => {
+                await this.#write({ mode: this.#modeFromHomeKit(value) }, phone);
             },
         });
         this.#bindSetpoint(Characteristic.TargetTemperature, (state) => this.#targetTemperature(state), {
-            write: async (value) => {
+            write: async (value, phone) => {
                 if (typeof value !== 'number') {
                     return;
                 }
-                await this.#write({ targetTemperatureC: value });
+                await this.#write({ targetTemperatureC: value }, phone);
             },
         });
         this.#bindSetpoint(Characteristic.HeatingThresholdTemperature, (state) => state.targetTemperatureLowC, {
             isUnused: () => this.#isSingleSetpointMode(),
-            write: async (value) => {
+            write: async (value, phone) => {
                 if (typeof value !== 'number') {
                     return;
                 }
-                await this.#write({ targetTemperatureLowC: value });
+                await this.#write({ targetTemperatureLowC: value }, phone);
             },
         });
         this.#bindSetpoint(Characteristic.CoolingThresholdTemperature, (state) => state.targetTemperatureHighC, {
             isUnused: () => this.#isSingleSetpointMode(),
-            write: async (value) => {
+            write: async (value, phone) => {
                 if (typeof value !== 'number') {
                     return;
                 }
-                await this.#write({ targetTemperatureHighC: value });
+                await this.#write({ targetTemperatureHighC: value }, phone);
             },
         });
         // Temperature values are always Celsius. The display-unit characteristic
@@ -175,9 +186,9 @@ class ThermostatAccessory extends base_1.NestAccessory {
      * and the deferred refresh pushes a value a tick later: HAP resets the error
      * status on both paths, so it cannot settle into a sticky "No Response".
      */
-    async #write(patch) {
+    async #write(patch, phone) {
         try {
-            await this.change(patch);
+            await this.change(patch, { phone });
         }
         catch (error) {
             throw this.#toHapError(error);
@@ -206,7 +217,10 @@ class ThermostatAccessory extends base_1.NestAccessory {
      * @param pace For a command to the whole house. A request that also holds a
      *   change of this thermostat alone does not have to keep it.
      */
-    change(patch, pace) {
+    change(patch, { pace, phone } = {}) {
+        const isOverlap = this.#isBusy() || Date.now() - this.#answeredAtMs < settings_1.LATE_EVENT_MS;
+        this.#isContested ||= isOverlap && phone !== this.#phone;
+        this.#phone = phone;
         return new Promise((resolve, reject) => {
             if (!this.#openRequest) {
                 this.#openRequest = { patch: {}, requests: [], pace };
@@ -246,7 +260,6 @@ class ThermostatAccessory extends base_1.NestAccessory {
             this.#queue.add({
                 change: (0, thermostat_write_1.readChange)(shown, patch),
                 requests,
-                isUrgent: patch.mode === 'off',
                 pace: open.pace,
             });
         }
@@ -279,24 +292,66 @@ class ThermostatAccessory extends base_1.NestAccessory {
         requests.forEach((request) => request.settle(reason));
         this.#refreshSoon();
     }
+    #isBusy() {
+        return Object.keys(this.#queue.pending).length > 0;
+    }
     /** Send a change, as one write or as two when it also turns Eco on. */
     async #send(change, signal) {
+        this.#forgetSettledWrites();
+        this.#sentFrom = this.#unconfirmedChange || this.#unconfirmedEco ? null : this.state;
         const { isEcoActive } = change;
         const isSetpointWrite = (0, thermostat_write_1.hasSetpoints)(change);
-        const writes = [];
-        if (isSetpointWrite) {
-            writes.push(this.#sendSetpoints(change, signal));
-        }
-        // An "Eco off" goes along with the setpoints.
-        if (isEcoActive !== undefined && (isEcoActive || !isSetpointWrite)) {
-            writes.push(this.#sendEco(isEcoActive, signal));
-        }
+        const isEcoWrite = isEcoActive !== undefined && (isEcoActive || !isSetpointWrite);
         // Both have to be over before the next change can go out.
-        const failed = (await Promise.allSettled(writes)).find((result) => result.status === 'rejected');
-        if (failed) {
-            this.log.debug(`${this.identity.name}: write failed: ${(0, sanitizers_1.sanitizeError)(failed.reason)}`);
-            throw failed.reason;
+        const [setpoints, eco] = await Promise.all([
+            isSetpointWrite ? this.#readFailure(this.#sendSetpoints(change, signal)) : undefined,
+            isEcoWrite ? this.#readFailure(this.#sendEco(isEcoActive, signal)) : undefined,
+        ]);
+        // An "Eco off" goes along with the setpoints.
+        return { setpoints, eco: isEcoWrite ? eco : setpoints };
+    }
+    async #readFailure(write) {
+        try {
+            await write;
+            return undefined;
         }
+        catch (error) {
+            this.log.debug(`${this.identity.name}: write failed: ${(0, sanitizers_1.sanitizeError)(error)}`);
+            return error instanceof Error ? error : new Error(String(error));
+        }
+    }
+    /**
+     * What Nest's report says about the write on its way.
+     *
+     * A report that shows for the first time what the write asks for can only come
+     * from that write, unless an older one of ours is still to be reported. With
+     * "Eco on" the write is two requests, and the report can be about one of them.
+     * A mode that is neither the one from before nor the one asked for is somebody
+     * else's.
+     *
+     * @returns `true` when the write landed, and an error when it must not be sent
+     *   again. An "off" is never given up.
+     */
+    #judge(change) {
+        const before = this.#sentFrom;
+        if (!before) {
+            return false;
+        }
+        const isOneRequest = !change.isEcoActive || !(0, thermostat_write_1.hasSetpoints)(change);
+        if (isOneRequest && (0, thermostat_write_1.isChangeReported)(this.state, change) && !(0, thermostat_write_1.isChangeReported)(before, change)) {
+            return true;
+        }
+        const { mode } = change;
+        const isOverruled = mode !== undefined && mode !== 'off' && this.state.mode !== undefined
+            && this.state.mode !== before.mode && this.state.mode !== mode;
+        return isOverruled && new Error('the mode was changed somewhere else meanwhile');
+    }
+    /** Everything, unless it switches on what Nest reports as off. Then somebody can have done that at the wall. */
+    #readRepeatable(change) {
+        const isSwitchedOn = (0, thermostat_write_1.hasSetpoints)(change) && this.state.mode === 'off'
+            && (0, thermostat_write_1.applyChange)(this.#writeBaseState(), change).mode !== 'off';
+        const { isEcoActive } = change;
+        return !isSwitchedOn ? change : isEcoActive === undefined ? {} : { isEcoActive };
     }
     async #sendEco(ecoOn, signal) {
         await this.platform.applyEcoWrite(this.deviceId, ecoOn, signal);
@@ -339,18 +394,26 @@ class ThermostatAccessory extends base_1.NestAccessory {
      * HAP now holds the value of each request that was done. One can decide what
      * another shows, as a mode does for the target temperature, so all are shown
      * again. That also clears the error of a request that failed.
+     *
+     * HAP tells a phone what another one set only after that phone's own answer.
+     * With two at once, the last one is left with the older value, so both get the
+     * outcome. A single phone does not, or its slider would jump back.
      */
     #noteAnswered(change, failure) {
         if (failure && (0, thermostat_write_1.hasSetpoints)(change)) {
             this.log.warn(`${this.identity.name}: update failed: ${(0, sanitizers_1.sanitizeError)(failure)}`);
         }
-        this.#refreshSoon();
+        this.#answeredAtMs = Date.now();
+        const isOutcome = this.#isContested && !this.#isBusy();
+        this.#isContested &&= !isOutcome;
+        this.#refreshSoon(isOutcome);
     }
     update(device) {
         super.update(device);
         // Checked on every report, not only at the next write: a report after the
         // echo can be a change made in the Nest app, and it must not be masked.
         this.#forgetSettledWrites();
+        this.#queue.noteReport((change) => this.#judge(change));
     }
     /**
      * Nest state with what was accepted, but not reported yet, applied.
@@ -382,7 +445,10 @@ class ThermostatAccessory extends base_1.NestAccessory {
             this.#unconfirmedChange = null;
         }
         const eco = this.#unconfirmedEco;
-        if (eco && eco.ecoOn === this.state.isEcoActive) {
+        if (eco && eco.stale !== null && this.state.isEcoActive !== eco.stale) {
+            this.#unconfirmedEco = { ...eco, stale: null };
+        }
+        if (eco && this.#unconfirmedEco?.stale === null && eco.ecoOn === this.state.isEcoActive) {
             this.#unconfirmedEco = null;
             this.#stopEchoTimer('Eco change');
         }
@@ -400,9 +466,9 @@ class ThermostatAccessory extends base_1.NestAccessory {
      * HAP stores the value, or the error status, *after* `onSet` is over, so a
      * synchronous `refresh()` could not correct it. Defer one tick.
      */
-    #refreshSoon() {
+    #refreshSoon(isForced = false) {
         setImmediate(() => {
-            this.binder.refresh();
+            this.binder.refresh(isForced);
         });
     }
     /** Humidity often arrives after the first Observe snapshot; bind when present. */
@@ -444,15 +510,15 @@ class ThermostatAccessory extends base_1.NestAccessory {
             // old while Observe is down, also when REST vouches for the rest.
             isCurrent: () => this.isReadingCurrent('observe'),
             unavailable: this.noResponse,
-            write: async (value) => {
-                await this.#writeEco(value === true || value === 1);
+            write: async (value, phone) => {
+                await this.#writeEco(value === true || value === 1, phone);
             },
         });
     }
     /** The same as {@link #write}, with its own log lines. */
-    async #writeEco(ecoOn) {
+    async #writeEco(ecoOn, phone) {
         try {
-            await this.change({ ecoOn });
+            await this.change({ ecoOn }, { phone });
         }
         catch (error) {
             if (!(error instanceof ControlOffError)) {
@@ -464,10 +530,16 @@ class ThermostatAccessory extends base_1.NestAccessory {
         this.log.info(`${this.identity.name}: Eco ${ecoOn ? 'on' : 'off'}`);
     }
     #awaitEcoEcho(ecoOn) {
-        this.#unconfirmedEco = { ecoOn, sentAtMs: Date.now() };
+        const older = this.#unconfirmedEco;
+        this.#unconfirmedEco = {
+            ecoOn,
+            sentAtMs: Date.now(),
+            stale: older ? older.stale ?? this.state.isEcoActive : null,
+        };
         this.#startEchoTimer('Eco change', () => {
+            const isSame = this.#unconfirmedEco?.ecoOn === this.state.isEcoActive;
             this.#unconfirmedEco = null;
-            return false;
+            return isSame;
         });
         this.#forgetSettledWrites();
     }

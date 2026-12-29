@@ -271,6 +271,12 @@ function isNear(reported: number | undefined, sent: number): boolean {
   return reported !== undefined && Math.abs(reported - sent) <= SETPOINT_ECHO_TOLERANCE_C
 }
 
+/** Whether Nest reports all that a change asks for, so that making it again alters nothing. */
+export function isChangeReported(state: ThermostatState, change: ThermostatChange): boolean {
+  return isSentChangeConfirmed(readOutstandingChange(state, change), readActiveMode(applyChange(state, change)))
+    && (change.isEcoActive === undefined || change.isEcoActive === state.isEcoActive)
+}
+
 /**
  * Whether Nest has reported everything of a change that a mode runs on.
  *

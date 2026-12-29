@@ -22,6 +22,7 @@ import {
   PLATFORM_NAME,
   SESSION_EXPIRY_MARGIN_MS,
   THERMOSTAT_WRITE_ECHO_MAX_MS,
+  WRITE_HANG_MS,
 } from '../../src/settings'
 import { loadSchemas } from '../../src/api/protobuf'
 import { MyNestPlatform } from '../../src/platform'
@@ -91,7 +92,7 @@ describe('an outage, as HomeKit sees it', () => {
   /** What REST lists. */
   let buckets: unknown[]
   /** Every thermostat write Nest was sent, oldest first, with how to accept it. */
-  let writes: Array<{ sent: string, accept: () => void }>
+  let writes: Array<{ sent: string, accept: () => void, refuse: () => void }>
   /** The HTTP status Google answers a sign-in with. */
   let googleStatus: number
   let isGoogleSilent: boolean
@@ -137,7 +138,8 @@ describe('an outage, as HomeKit sees it', () => {
         })
         if (url.includes('BatchUpdateState')) {
           const accept = (): void => resolve(new Response(new Uint8Array(), { status: 200 }))
-          writes.push({ sent: describeWrite(init?.body), accept })
+          const refuse = (): void => resolve(new Response('', { status: 500 }))
+          writes.push({ sent: describeWrite(init?.body), accept, refuse })
           if (!isWriteHeld) {
             accept()
           }
@@ -218,9 +220,13 @@ describe('an outage, as HomeKit sees it', () => {
       : trait)
 
   /** Change something in a HomeKit request of its own. */
-  async function request(change: { handleSetRequest: (value: never) => Promise<unknown> }, value: unknown) {
+  async function request(
+    change: { handleSetRequest: (value: never, phone: never) => Promise<unknown> },
+    value: unknown,
+    phone?: object,
+  ) {
     const result = { outcome: 'waiting' as unknown }
-    change.handleSetRequest(value as never)
+    change.handleSetRequest(value as never, phone as never)
       .then(() => { result.outcome = 'done' }, (status: unknown) => { result.outcome = status })
     await jest.advanceTimersByTimeAsync(1)
     return result
@@ -480,7 +486,8 @@ describe('an outage, as HomeKit sees it', () => {
         await jest.advanceTimersByTimeAsync(SETTLED_MS)
         await acceptLast()
 
-        expect(sent()).toEqual(['COOL 25', 'HEAT 21'])
+        // One that ended another goes out once more, in case Nest still finishes that.
+        expect(sent()).toEqual(['COOL 25', 'HEAT 21', ...(isAnswered ? [] : ['HEAT 21'])])
         expect(back.outcome).toBe('done')
       })
 
@@ -508,6 +515,185 @@ describe('an outage, as HomeKit sees it', () => {
       expect(sent()).toEqual(['OFF 24', 'HEAT 24'])
     })
 
+    describe('and Nest still finishes a request that the plugin gave up', () => {
+      const OFF = 0
+      const HEAT = 1
+
+      it('sends an Off once more, also when something else followed it', async () => {
+        await request(target('THERM01'), 23)
+        const off = await request(mode('THERM01'), OFF)
+        await acceptLast()
+        const on = await request(eco('THERM01'), true)
+        await acceptLast()
+        expect([off.outcome, on.outcome]).toEqual(['done', 'done'])
+        expect(sent()).toEqual(['HEAT 23', 'OFF 23', 'eco ON'])
+
+        // The request from the start lands now, and Nest reports Heat.
+        await jest.advanceTimersByTimeAsync(WRITE_HANG_MS)
+
+        expect(sent().slice(3)).toEqual(['OFF 23', 'eco ON'])
+      })
+
+      it('sends a temperature once more, but does not switch the heat back on for it', async () => {
+        await request(target('THERM01'), 22)
+        await jest.advanceTimersByTimeAsync(WRITE_HANG_MS)
+        await request(target('THERM01'), 23)
+        await acceptLast()
+        const connection = await observe.session()
+        connection.push(buildFrame(switchedOff('THERM01')))
+        await jest.advanceTimersByTimeAsync(WRITE_HANG_MS)
+
+        expect(sent()).toEqual(['HEAT 22', 'HEAT 23', 'OFF 23'])
+      })
+
+      it('leaves out a mode that was switched off at the wall meanwhile', async () => {
+        await deliver(switchedOff('THERM01'))
+        await request(mode('THERM01'), HEAT)
+        await jest.advanceTimersByTimeAsync(WRITE_HANG_MS)
+        await request(target('THERM01'), 23)
+        await acceptLast()
+        const connection = await observe.session()
+        connection.push(buildFrame(switchedOff('THERM01')))
+        await jest.advanceTimersByTimeAsync(2 * WRITE_HANG_MS)
+
+        expect(sent()).toEqual(['HEAT 21', 'HEAT 23'])
+      })
+    })
+
+    it('does not start an Off over when it is asked for again', async () => {
+      const first = await request(mode('THERM01'), 0)
+      await jest.advanceTimersByTimeAsync(WRITE_HANG_MS - 1_000)
+      const second = await request(mode('THERM01'), 0)
+      expect(sent()).toEqual(['OFF 21'])
+      await acceptLast()
+      await acceptLast()
+
+      expect([first.outcome, second.outcome]).toEqual(['done', 'done'])
+    })
+
+    it('ends Eco with a temperature that comes right after Eco was switched off and on', async () => {
+      await deliver(ecoTrait('THERM01', 'ON'))
+      await request(eco('THERM01'), false)
+      await acceptLast()
+      await request(eco('THERM01'), true)
+      await acceptLast()
+      // The report of the first change, a moment after the second one was taken.
+      await deliver(ecoTrait('THERM01', 'OFF'))
+      await expect(eco('THERM01').handleGetRequest()).resolves.toBe(true)
+
+      await request(target('THERM01'), 22)
+      expect(sent()).toEqual(['eco OFF', 'eco ON', 'eco OFF, HEAT 22'])
+    })
+
+    it.each([
+      ['Eco', 1, ['done', NO_RESPONSE]],
+      ['the temperature', 0, [NO_RESPONSE, 'done']],
+    ])('answers the rest of a scene as done when Nest refuses only %s', async (_label, refused, expected) => {
+      const results = await Promise.all([request(target('THERM01'), 23), request(eco('THERM01'), true)])
+      expect(sent()).toEqual(['HEAT 23', 'eco ON'])
+      writes.forEach((write, index) => index === refused ? write.refuse() : write.accept())
+      await jest.advanceTimersByTimeAsync(1)
+
+      expect(results.map((result) => result.outcome)).toEqual(expected)
+    })
+
+    it('switches Eco in six rooms before HomeKit gives up, also when Nest is slow', async () => {
+      const others = ['THERM02', 'THERM03', 'THERM04', 'THERM05', 'THERM06']
+      await deliver(...others.flatMap((id) => [thermostat(id), ecoTrait(id, 'OFF')]))
+      const house = await request(eco(GLOBAL_ECO_DEVICE_ID), true)
+      for (let answered = 0, seconds = 0; seconds < 8; seconds += 4) {
+        await jest.advanceTimersByTimeAsync(4_000)
+        const open = writes.slice(answered)
+        answered = writes.length
+        open.forEach((write) => write.accept())
+      }
+      await jest.advanceTimersByTimeAsync(1)
+
+      expect(house.outcome).toBe('done')
+    })
+
+    describe('and two phones set the temperature', () => {
+      const events = (): unknown[] => {
+        const values: unknown[] = []
+        target('THERM01').on('change' as never, ((change: { reason: string, newValue: unknown }) => {
+          if (change.reason === 'event') {
+            values.push(change.newValue)
+          }
+        }) as never)
+        return values
+      }
+
+      it('tells both what it is now, because HAP leaves the last one with the older value', async () => {
+        const told = events()
+        await request(target('THERM01'), 22, { phone: 1 })
+        await request(target('THERM01'), 23, { phone: 2 })
+        await acceptLast()
+        expect(told).toEqual([])
+        await acceptLast()
+
+        expect(told).toEqual([23])
+      })
+
+      it('says nothing extra to a single phone, whose slider would jump back', async () => {
+        const told = events()
+        const phone = { phone: 1 }
+        for (const celsius of [21.5, 22, 22.5]) {
+          await request(target('THERM01'), celsius, phone)
+          await acceptLast()
+        }
+
+        expect(sent()).toHaveLength(3)
+        expect(told).toEqual([])
+      })
+    })
+
+    describe('and a mode change hangs', () => {
+      const HEAT = 1
+
+      it('is done once Nest reports it, and is not sent again after an Off at the wall', async () => {
+        await deliver(switchedOff('THERM01'))
+        const heat = await request(mode('THERM01'), HEAT)
+        await deliver(thermostat('THERM01'))
+        expect(heat.outcome).toBe('done')
+        await deliver(switchedOff('THERM01'))
+        await jest.advanceTimersByTimeAsync(2 * BATCH_UPDATE_TIMEOUT_MS)
+
+        expect(sent()).toEqual(['HEAT 21'])
+      })
+
+      it('is given up when somebody switches the thermostat off before it landed', async () => {
+        const heat = await request(mode('THERM01'), HEAT)
+        await deliver(switchedOff('THERM01'))
+        expect(heat.outcome).toBe(NO_RESPONSE)
+        await jest.advanceTimersByTimeAsync(2 * BATCH_UPDATE_TIMEOUT_MS)
+
+        expect(sent()).toEqual(['HEAT 21'])
+      })
+
+      it('is not taken for done by the late report of an older change', async () => {
+        await deliver(switchedOff('THERM01'))
+        for (const value of [HEAT, 0]) {
+          await request(mode('THERM01'), value)
+          await acceptLast()
+        }
+        const heat = await request(mode('THERM01'), HEAT)
+        await deliver(thermostat('THERM01'))
+        expect(heat.outcome).toBe('waiting')
+
+        await jest.advanceTimersByTimeAsync(BATCH_UPDATE_TIMEOUT_MS)
+        expect(sent()).toEqual(['HEAT 21', 'OFF 21', 'HEAT 21', 'HEAT 21'])
+      })
+
+      it('is sent again when nothing says that it landed, and an Off always is', async () => {
+        const off = await request(mode('THERM01'), 0)
+        await deliver(thermostat('THERM01').filter((trait) => trait.key === 'backplate_temperature'))
+        expect(off.outcome).toBe('waiting')
+        await jest.advanceTimersByTimeAsync(BATCH_UPDATE_TIMEOUT_MS)
+
+        expect(sent()).toEqual(['OFF 21', 'OFF 21'])
+      })
+    })
+
     it('does not repeat a change that hung once the same change was made again', async () => {
       const { OFF, HEAT } = api.hap.Characteristic.TargetHeatingCoolingState
       await deliver(switchedOff('THERM01'))
@@ -522,27 +708,30 @@ describe('an outage, as HomeKit sees it', () => {
       await deliver(switchedOff('THERM01'))
       await jest.advanceTimersByTimeAsync(2 * BATCH_UPDATE_TIMEOUT_MS)
 
-      expect(sent()).toEqual(['HEAT 21', 'HEAT 21'])
+      // The third one went out while Nest reported Heat.
+      expect(sent()).toEqual(['HEAT 21', 'HEAT 21', 'HEAT 21'])
       await expect(mode('THERM01').handleGetRequest()).resolves.toBe(OFF)
     })
 
     it('does not keep the other rooms waiting for Eco while one thermostat hangs', async () => {
-      const others = ['THERM02', 'THERM03', 'THERM04']
+      const others = ['THERM02', 'THERM03', 'THERM04', 'THERM05']
       await deliver(...others.flatMap((id) => [thermostat(id), ecoTrait(id, 'OFF')]), ecoTrait('THERM01', 'ON'))
       await request(target('THERM01'), 22)
       const house = await request(eco(GLOBAL_ECO_DEVICE_ID), true)
-      // Two at a time.
-      expect(sent()).toEqual(['eco OFF, HEAT 22', 'eco ON', 'eco ON'])
-      writes[1]?.accept()
-      await acceptLast()
+      // Three at a time.
       expect(sent()).toEqual(['eco OFF, HEAT 22', 'eco ON', 'eco ON', 'eco ON'])
+      writes[1]?.accept()
+      writes[2]?.accept()
+      await acceptLast()
+      expect(sent()).toEqual(['eco OFF, HEAT 22', 'eco ON', 'eco ON', 'eco ON', 'eco ON'])
       await acceptLast()
 
       await jest.advanceTimersByTimeAsync(SETTLED_MS)
       writes.forEach((write) => write.accept())
       await jest.advanceTimersByTimeAsync(1)
-      expect(sent().slice(4)).toEqual(['HEAT 22', 'eco ON'])
       expect(house.outcome).toBe('done')
+      // And once more, because Nest can still finish the one that hung.
+      expect(sent().slice(5)).toEqual(['HEAT 22', 'eco ON', 'HEAT 22', 'eco ON'])
     })
 
     describe('on a thermostat that only REST reports', () => {
@@ -595,8 +784,9 @@ describe('an outage, as HomeKit sees it', () => {
       writes.forEach((write) => write.accept())
       await jest.advanceTimersByTimeAsync(1)
 
-      expect(sent()).toEqual(['eco OFF, OFF 21', 'OFF 21', 'eco ON'])
       expect([off.outcome, on.outcome]).toEqual(['done', 'done'])
+      // And once more, because Nest can still finish the one that hung.
+      expect(sent()).toEqual(['eco OFF, OFF 21', 'OFF 21', 'eco ON', 'OFF 21', 'eco ON'])
     })
 
     it('ends Eco with the Off when the change that should have ended it hangs', async () => {

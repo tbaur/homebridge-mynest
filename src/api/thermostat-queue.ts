@@ -15,8 +15,11 @@
  * {@link WRITE_HANG_MS}, and at once when it switches the thermostat off.
  *
  * Whatever the write before did not get done goes along with the next one. So
- * an "off" is not lost when something newer ends it, and it does not matter
- * whether Nest got a write that was ended.
+ * an "off" is not lost when something newer ends it.
+ *
+ * Nest can still finish a write that was ended, and that undoes the newer one.
+ * So what Nest took since then goes out once more, {@link WRITE_HANG_MS} after
+ * the end.
  *
  * A HomeKit request is answered by the write that carries it. One whose value a
  * newer request replaced on the way shares that answer, because by then HomeKit
@@ -39,8 +42,6 @@ export interface ThermostatRequest {
 export interface QueuedWrite {
   readonly change: ThermostatChange
   readonly requests: readonly ThermostatRequest[]
-  /** Do not wait for an older write. For an "off". */
-  readonly isUrgent?: boolean
   /** Shared with other thermostats that are changed by the same command. */
   readonly pace?: WritePace
 }
@@ -48,6 +49,21 @@ export interface QueuedWrite {
 interface SentWrite extends QueuedWrite {
   readonly sentAtMs: number
   readonly end: AbortController
+}
+
+/** Why Nest did not take the Eco position or the rest of a write. Turned on, Eco is a request of its own. */
+export interface WriteFailures {
+  readonly eco?: Error
+  readonly setpoints?: Error
+}
+
+export interface QueueHooks {
+  /** Sends a change. Never rejects. */
+  readonly send: (change: ThermostatChange, signal: AbortSignal) => Promise<WriteFailures>
+  /** Called after the requests of a write were answered. */
+  readonly onAnswered: (change: ThermostatChange, failure?: Error) => void
+  /** The part of a change that may go out once more, although nobody asks for it at that moment. */
+  readonly readRepeatable: (change: ThermostatChange) => ThermostatChange
 }
 
 /**
@@ -91,29 +107,31 @@ function join(older: QueuedWrite, newer: QueuedWrite): QueuedWrite {
   return {
     change,
     requests: requests.filter((request) => !isReplaced(request)),
-    isUrgent: newer.isUrgent,
     pace: older.pace && newer.pace,
   }
 }
 
+/** Take a write apart into the rest and Eco. Nest can refuse one and take the other. */
+function split({ change, requests, pace }: QueuedWrite): ReadonlyArray<readonly [keyof WriteFailures, QueuedWrite]> {
+  const { isEcoActive, ...setpoints } = change
+  const eco = isEcoActive === undefined ? {} : { isEcoActive }
+  return ([
+    ['setpoints', { change: setpoints, requests: requests.filter(({ ecoOn }) => ecoOn === undefined), pace }],
+    ['eco', { change: eco, requests: requests.filter(({ ecoOn }) => ecoOn !== undefined), pace }],
+  ] as const).filter(([, part]) => Object.keys(part.change).length > 0)
+}
+
 export class ThermostatQueue {
-  readonly #send: (change: ThermostatChange, signal: AbortSignal) => Promise<void>
-  readonly #onAnswered: (change: ThermostatChange, failure?: Error) => void
+  readonly #hooks: QueueHooks
   #current: SentWrite | null = null
   #waiting: QueuedWrite | null = null
-  #hangTimer: NodeJS.Timeout | undefined
+  /** What Nest took since a write was ended, and when that goes out once more. `null` when none can still land. */
+  #repeat: { readonly change: ThermostatChange, readonly atMs: number } | null = null
+  #timer: NodeJS.Timeout | undefined
   #isStopped = false
 
-  /**
-   * @param send Sends a change. Rejects when Nest did not take it.
-   * @param onAnswered Called after the requests of a write were answered.
-   */
-  constructor(
-    send: (change: ThermostatChange, signal: AbortSignal) => Promise<void>,
-    onAnswered: (change: ThermostatChange, failure?: Error) => void,
-  ) {
-    this.#send = send
-    this.#onAnswered = onAnswered
+  constructor(hooks: QueueHooks) {
+    this.#hooks = hooks
   }
 
   /** Everything that Nest has not answered yet. */
@@ -131,14 +149,41 @@ export class ThermostatQueue {
     this.#advance()
   }
 
+  /**
+   * Let Nest's report decide the write on its way, when its answer is not there yet.
+   *
+   * One that hangs is sent again after half a minute. By then somebody can have
+   * changed the mode at the wall, and that would undo it.
+   *
+   * @param judge Returns `true` when the report shows that the write landed, and
+   *   an error when it must not be sent again.
+   */
+  noteReport(judge: (change: ThermostatChange) => Error | boolean): void {
+    const write = this.#current
+    // With a repeat to come, the report can be about a write that was ended.
+    const verdict = write && !this.#repeat && judge(write.change)
+    if (write && verdict) {
+      this.#current = null
+      if (verdict === true) {
+        write.end.abort()
+        this.#answer(write)
+      } else {
+        this.#end(write)
+        this.#answer(write, verdict)
+      }
+      this.#advance()
+    }
+  }
+
   /** End everything. Nothing is sent after this. */
   stop(): void {
     this.#isStopped = true
-    clearTimeout(this.#hangTimer)
+    clearTimeout(this.#timer)
     const open = [this.#current, this.#waiting]
     this.#current?.end.abort()
     this.#current = null
     this.#waiting = null
+    this.#repeat = null
     for (const write of open) {
       if (write) {
         this.#answer(write, new ConfigurationError('Nest transport is stopped'))
@@ -146,38 +191,62 @@ export class ThermostatQueue {
     }
   }
 
-  /** Send the waiting write, if it is its turn. */
-  readonly #advance = (): void => {
-    clearTimeout(this.#hangTimer)
-    const next = this.#waiting
+  /** When the next write goes out, unless the one on its way is over before that. */
+  #readNextAtMs(): number {
     const older = this.#current
-    if (!next) {
+    if (!this.#waiting) {
+      return older ? Infinity : this.#repeat?.atMs ?? Infinity
+    }
+    // An older "off" does the same, and ending it would only start it over.
+    const isOffAtOnce = this.#waiting.change.mode === 'off' && older?.change.mode !== 'off'
+    return older && !isOffAtOnce ? older.sentAtMs + WRITE_HANG_MS : 0
+  }
+
+  /** Send the next write, if it is its turn. */
+  readonly #advance = (): void => {
+    clearTimeout(this.#timer)
+    const waitMs = this.#readNextAtMs() - Date.now()
+    if (waitMs === Infinity) {
       return
     }
-    const waitMs = older && !next.isUrgent ? older.sentAtMs + WRITE_HANG_MS - Date.now() : 0
     if (waitMs > 0) {
-      this.#hangTimer = setTimeout(this.#advance, waitMs)
+      this.#timer = setTimeout(this.#advance, waitMs)
       // Homebridge owns the process lifetime; this must not hold Node open.
-      this.#hangTimer.unref?.()
+      this.#timer.unref?.()
       return
     }
-    if (next.pace?.take(this.#advance) === false) {
+    const older = this.#current
+    const next = this.#waiting ?? this.#takeRepeat()
+    if (!next || next.pace?.take(this.#advance) === false) {
       return
     }
 
     this.#waiting = null
-    this.#current = { ...(older ? join(older, next) : next), sentAtMs: Date.now(), end: new AbortController() }
-    older?.end.abort()
+    this.#current = {
+      ...(older ? join(older, next) : next),
+      sentAtMs: Date.now(),
+      end: new AbortController(),
+    }
+    if (older) {
+      this.#end(older)
+    }
     void this.#run(this.#current, next.pace)
   }
 
+  /** Stop waiting for a write that has not landed. It still can, and then undoes what Nest takes from now on. */
+  #end(write: SentWrite): void {
+    write.end.abort()
+    this.#repeat = { change: this.#repeat?.change ?? {}, atMs: Date.now() + WRITE_HANG_MS }
+  }
+
+  #takeRepeat(): QueuedWrite | null {
+    const change = this.#hooks.readRepeatable(this.#repeat?.change ?? {})
+    this.#repeat = null
+    return Object.keys(change).length > 0 ? { change, requests: [] } : null
+  }
+
   async #run(write: SentWrite, pace: WritePace | undefined): Promise<void> {
-    let failure: Error | undefined
-    try {
-      await this.#send(write.change, write.end.signal)
-    } catch (error) {
-      failure = error instanceof Error ? error : new Error(String(error))
-    }
+    const failures = await this.#hooks.send(write.change, write.end.signal)
     pace?.release()
     // Ended by a newer write, which answers for this one too.
     if (this.#current !== write) {
@@ -185,16 +254,21 @@ export class ThermostatQueue {
     }
 
     this.#current = null
-    if (failure && this.#waiting) {
-      this.#waiting = join(write, this.#waiting)
-    } else {
-      this.#answer(write, failure)
+    for (const [name, part] of split(write)) {
+      if (failures[name] && this.#waiting) {
+        this.#waiting = join(part, this.#waiting)
+      } else {
+        this.#answer(part, failures[name])
+      }
     }
     this.#advance()
   }
 
   #answer(write: QueuedWrite, failure?: Error): void {
+    if (this.#repeat && !failure) {
+      this.#repeat = { ...this.#repeat, change: { ...this.#repeat.change, ...write.change } }
+    }
     write.requests.forEach((request) => request.settle(failure))
-    this.#onAnswered(write.change, failure)
+    this.#hooks.onAnswered(write.change, write.requests.length > 0 ? failure : undefined)
   }
 }

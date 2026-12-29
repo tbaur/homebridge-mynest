@@ -15,8 +15,11 @@
  * {@link WRITE_HANG_MS}, and at once when it switches the thermostat off.
  *
  * Whatever the write before did not get done goes along with the next one. So
- * an "off" is not lost when something newer ends it, and it does not matter
- * whether Nest got a write that was ended.
+ * an "off" is not lost when something newer ends it.
+ *
+ * Nest can still finish a write that was ended, and that undoes the newer one.
+ * So what Nest took since then goes out once more, {@link WRITE_HANG_MS} after
+ * the end.
  *
  * A HomeKit request is answered by the write that carries it. One whose value a
  * newer request replaced on the way shares that answer, because by then HomeKit
@@ -34,10 +37,21 @@ export interface ThermostatRequest {
 export interface QueuedWrite {
     readonly change: ThermostatChange;
     readonly requests: readonly ThermostatRequest[];
-    /** Do not wait for an older write. For an "off". */
-    readonly isUrgent?: boolean;
     /** Shared with other thermostats that are changed by the same command. */
     readonly pace?: WritePace;
+}
+/** Why Nest did not take the Eco position or the rest of a write. Turned on, Eco is a request of its own. */
+export interface WriteFailures {
+    readonly eco?: Error;
+    readonly setpoints?: Error;
+}
+export interface QueueHooks {
+    /** Sends a change. Never rejects. */
+    readonly send: (change: ThermostatChange, signal: AbortSignal) => Promise<WriteFailures>;
+    /** Called after the requests of a write were answered. */
+    readonly onAnswered: (change: ThermostatChange, failure?: Error) => void;
+    /** The part of a change that may go out once more, although nobody asks for it at that moment. */
+    readonly readRepeatable: (change: ThermostatChange) => ThermostatChange;
 }
 /**
  * Lets only a few writes of a house-wide command out at the same time.
@@ -54,14 +68,20 @@ export declare class WritePace {
 }
 export declare class ThermostatQueue {
     #private;
-    /**
-     * @param send Sends a change. Rejects when Nest did not take it.
-     * @param onAnswered Called after the requests of a write were answered.
-     */
-    constructor(send: (change: ThermostatChange, signal: AbortSignal) => Promise<void>, onAnswered: (change: ThermostatChange, failure?: Error) => void);
+    constructor(hooks: QueueHooks);
     /** Everything that Nest has not answered yet. */
     get pending(): ThermostatChange;
     add(write: QueuedWrite): void;
+    /**
+     * Let Nest's report decide the write on its way, when its answer is not there yet.
+     *
+     * One that hangs is sent again after half a minute. By then somebody can have
+     * changed the mode at the wall, and that would undo it.
+     *
+     * @param judge Returns `true` when the report shows that the write landed, and
+     *   an error when it must not be sent again.
+     */
+    noteReport(judge: (change: ThermostatChange) => Error | boolean): void;
     /** End everything. Nothing is sent after this. */
     stop(): void;
 }

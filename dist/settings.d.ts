@@ -104,6 +104,11 @@ export declare const THERMOSTAT_WRITE_ECHO_MAX_MS = 60000;
  */
 export declare const WRITE_HANG_MS = 4000;
 /**
+ * How long after the answer to one phone HAP can still tell it what another one
+ * set before. HAP collects its events for a quarter of a second.
+ */
+export declare const LATE_EVENT_MS = 1000;
+/**
  * How long to hold a REST `subscribe` long-poll open before aborting it.
  *
  * Nest parks the request until something changes, so the client decides the

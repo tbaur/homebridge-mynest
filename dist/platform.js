@@ -109,9 +109,10 @@ const KIND_LABELS = {
  *
  * Unbounded fan-out sent one BatchUpdateState POST per thermostat at once, with
  * no breaker in front of them; a single 429 or WAF 403 from that burst fails
- * the batch and the user retries, feeding the loop.
+ * the batch and the user retries, feeding the loop. With three, six thermostats
+ * are done before HomeKit gives up, also when Nest takes four seconds for each.
  */
-const ECO_WRITE_CONCURRENCY = 2;
+const ECO_WRITE_CONCURRENCY = 3;
 /** Whether a redacted structured-log line is still valid JSON. */
 function isParseableJson(value) {
     try {
@@ -900,7 +901,7 @@ class MyNestPlatform {
         // Every thermostat gets the change now, so that a newer one for the same
         // thermostat finds it. The writes go out a few at a time.
         const pace = new thermostat_queue_1.WritePace(ECO_WRITE_CONCURRENCY);
-        const results = await Promise.allSettled(thermostats.map(({ handler }) => handler.change({ ecoOn }, pace)));
+        const results = await Promise.allSettled(thermostats.map(({ handler }) => handler.change({ ecoOn }, { pace })));
         let failedCount = 0;
         for (const [index, result] of results.entries()) {
             if (result.status === 'rejected') {

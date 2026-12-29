@@ -376,7 +376,10 @@ class NestTransport {
             // Success is logged by the accessory with the HomeKit display name.
         }
         catch (error) {
-            this.#options.metrics?.apiRequest?.(Date.now() - started, false, { networked: true });
+            // One that the plugin ended itself says nothing about Nest.
+            if (!ended.aborted) {
+                this.#options.metrics?.apiRequest?.(Date.now() - started, false, { networked: true });
+            }
             // The next write or loop cycle signs in again instead of reusing a
             // session Nest has refused.
             if (error instanceof errors_1.AuthenticationError && this.#session === session && !this.#isSessionYoung(session)) {
