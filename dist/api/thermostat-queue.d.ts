@@ -6,51 +6,48 @@
  *
  * @fileoverview The order in which changes to one thermostat reach Nest.
  *
- * Two writes that overlap can land in either order, so a thermostat has one
- * write on its way, and at most one that waits. A change that comes in the
+ * Two writes that overlap can land in either order. So a thermostat has one
+ * write on its way and at most one that waits. A change that comes in the
  * meantime joins the one that waits.
  *
- * The waiting write goes out when the one before it is over. It goes out sooner,
- * and ends the one before it, when that one has been on its way for
- * {@link WRITE_HANG_MS}, and at once when it switches the thermostat off.
+ * The waiting write goes out when the one before it is over. It overtakes that
+ * one after {@link WRITE_HANG_MS}, and at once when it switches the thermostat
+ * off. It then carries what the older one asked for too.
  *
- * Whatever the write before did not get done goes along with the next one. So
- * an "off" is not lost when something newer ends it.
+ * An overtaken write gets no retry, but its request is left to finish. When Nest
+ * takes it after a newer one, it has undone that one, and what Nest took since
+ * then goes out once more.
  *
- * Nest can still finish a write that was ended, and that undoes the newer one.
- * So what Nest took since then goes out once more, {@link WRITE_HANG_MS} after
- * the end.
- *
- * A HomeKit request is answered by the write that carries it. One whose value a
- * newer request replaced on the way shares that answer, because by then HomeKit
- * shows the newer value. An Eco position is different: another switch or a
- * temperature can replace it, so it is reported as failed.
+ * A HomeKit request is done when Nest takes a write that carries it, also when
+ * a newer mode or setpoint replaced its value on the way. A replaced Eco
+ * position fails, because another switch or a temperature can have replaced it.
  */
-import type { ThermostatChange } from './thermostat-write';
+import { type ThermostatChange } from './thermostat-write';
 /** One HomeKit request that is not answered yet. */
 export interface ThermostatRequest {
-    /** The Eco position that it asks for, if it is about Eco. */
+    /** Only for a request about Eco. */
     readonly ecoOn?: boolean;
+    /** Only the first call counts. */
     readonly settle: (failure?: Error) => void;
 }
-/** A write to make, with the requests that it answers. */
+/** A change to make, with the requests that it answers. A repeat answers none. */
 export interface QueuedWrite {
     readonly change: ThermostatChange;
     readonly requests: readonly ThermostatRequest[];
     /** Shared with other thermostats that are changed by the same command. */
     readonly pace?: WritePace;
 }
-/** Why Nest did not take the Eco position or the rest of a write. Turned on, Eco is a request of its own. */
-export interface WriteFailures {
-    readonly eco?: Error;
-    readonly setpoints?: Error;
-}
 export interface QueueHooks {
-    /** Sends a change. Never rejects. */
-    readonly send: (change: ThermostatChange, signal: AbortSignal) => Promise<WriteFailures>;
-    /** Called after the requests of a write were answered. */
-    readonly onAnswered: (change: ThermostatChange, failure?: Error) => void;
-    /** The part of a change that may go out once more, although nobody asks for it at that moment. */
+    /**
+     * Makes one request to Nest. Never rejects. `retries` ends the retries, but a
+     * request that is out is left to finish.
+     *
+     * @returns The change as Nest will report it, or why Nest did not take it.
+     */
+    readonly send: (change: ThermostatChange, retries: AbortSignal) => Promise<ThermostatChange | Error>;
+    /** Called after an answer to HomeKit. `result` is what Nest took, if it is the newest, or why it failed. */
+    readonly onAnswered: (change: ThermostatChange, result?: ThermostatChange | Error) => void;
+    /** The part of a change that may go out although nobody asks for it at that moment. */
     readonly readRepeatable: (change: ThermostatChange) => ThermostatChange;
 }
 /**
@@ -73,15 +70,13 @@ export declare class ThermostatQueue {
     get pending(): ThermostatChange;
     add(write: QueuedWrite): void;
     /**
-     * Let Nest's report decide the write on its way, when its answer is not there yet.
+     * Let Nest's report decide a write before its answer does.
      *
-     * One that hangs is sent again after half a minute. By then somebody can have
-     * changed the mode at the wall, and that would undo it.
-     *
-     * @param judge Returns `true` when the report shows that the write landed, and
-     *   an error when it must not be sent again.
+     * @param judge Returns `true` when Nest took the write, and an error when
+     *   somebody has changed the mode since. A mode that waits is older than that,
+     *   and it is not an "off", because that one does not wait.
      */
     noteReport(judge: (change: ThermostatChange) => Error | boolean): void;
-    /** End everything. Nothing is sent after this. */
+    /** Answer everything. Nothing is sent after this. */
     stop(): void;
 }

@@ -20,7 +20,7 @@ import {
   isSetpointReported,
   readChange,
   readOutstandingChange,
-  readSentSetpoints,
+  readSentChange,
   type ThermostatPatch,
   type ThermostatSetpointWrite,
 } from '../../../src/api/thermostat-write'
@@ -290,18 +290,18 @@ describe('what a sent write changes', () => {
   const heating: ThermostatState = { ...baseState, canCool: true }
   const sentFor = (state: ThermostatState, patch: ThermostatPatch) => {
     const change = readChange(state, patch)
-    return readSentSetpoints(state, change, buildThermostatSetpointWrite('DEVICE_ABC', state, change))
+    return readSentChange(state, change, buildThermostatSetpointWrite('DEVICE_ABC', state, change))
   }
 
   it('is only what the user asked for, and the bound that gave way', () => {
     expect(sentFor(heating, { targetTemperatureC: 22 })).toMatchObject({ targetTemperatureLowC: 22 })
     expect(sentFor(heating, { targetTemperatureC: 22 }).targetTemperatureHighC).toBeUndefined()
     expect(sentFor(heating, { targetTemperatureC: 25 })).toMatchObject({ targetTemperatureLowC: 25, targetTemperatureHighC: 27 })
-    expect(sentFor({ ...heating, isEcoActive: true }, { mode: 'off' })).toEqual({ mode: 'off', lastHvacMode: 'heat' })
+    expect(sentFor(heating, { mode: 'off' })).toEqual({ mode: 'off', lastHvacMode: 'heat' })
   })
 
   it('leaves out the numbers that were made up for a setpoint Nest never reported', () => {
-    expect(sentFor({ mode: 'heat' }, { mode: 'off' })).toEqual({ mode: 'off', lastHvacMode: 'heat' })
+    expect(sentFor({ mode: 'heat', isEcoActive: false }, { mode: 'off' })).toEqual({ mode: 'off', lastHvacMode: 'heat' })
   })
 
   it('leaves a mode alone that was changed at the wall', () => {

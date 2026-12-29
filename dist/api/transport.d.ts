@@ -182,12 +182,12 @@ export declare class NestTransport {
      * @param build Makes the write from what Nest reports now. Called for every
      *   attempt, because one can come half a minute after the last, and someone can
      *   switch the thermostat off in between.
-     * @param signal Ends the write.
+     * @param retries Ends the retries. A request that is out is left to finish.
      * @returns The write that Nest accepted.
      */
-    updateThermostatSettings(build: () => ThermostatSetpointWrite, signal: AbortSignal): Promise<ThermostatSetpointWrite>;
+    updateThermostatSettings(build: () => ThermostatSetpointWrite, retries: AbortSignal): Promise<ThermostatSetpointWrite>;
     /** Push Eco on/off through BatchUpdateState for one thermostat. */
-    updateEcoMode(resourceId: string, ecoOn: boolean, signal: AbortSignal): Promise<void>;
+    updateEcoMode(resourceId: string, ecoOn: boolean, retries: AbortSignal): Promise<void>;
     /** Stop both loops and release the session. */
     stop(): void;
 }

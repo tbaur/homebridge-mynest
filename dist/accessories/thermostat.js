@@ -58,12 +58,12 @@ class ThermostatAccessory extends base_1.NestAccessory {
     /** The HomeKit request that is being read. Closes at the end of this tick. */
     #openRequest = null;
     #queue = new thermostat_queue_1.ThermostatQueue({
-        send: (change, signal) => this.#send(change, signal),
-        onAnswered: (change, failure) => this.#noteAnswered(change, failure),
+        send: (change, retries) => this.#send(change, retries),
+        onAnswered: (change, result) => this.#noteAnswered(change, result),
         readRepeatable: (change) => this.#readRepeatable(change),
     });
-    /** What Nest reported when the last write went out. `null` when an older one was not reported by then. */
-    #sentFrom = null;
+    /** Every write that Nest can still report. */
+    #recent = [];
     /** The phone that made the last change. */
     #phone;
     #answeredAtMs = 0;
@@ -295,25 +295,30 @@ class ThermostatAccessory extends base_1.NestAccessory {
     #isBusy() {
         return Object.keys(this.#queue.pending).length > 0;
     }
-    /** Send a change, as one write or as two when it also turns Eco on. */
-    async #send(change, signal) {
+    /** Make one request to Nest, for the setpoints or for Eco. */
+    async #send(change, retries) {
         this.#forgetSettledWrites();
-        this.#sentFrom = this.#unconfirmedChange || this.#unconfirmedEco ? null : this.state;
-        const { isEcoActive } = change;
-        const isSetpointWrite = (0, thermostat_write_1.hasSetpoints)(change);
-        const isEcoWrite = isEcoActive !== undefined && (isEcoActive || !isSetpointWrite);
-        // Both have to be over before the next change can go out.
-        const [setpoints, eco] = await Promise.all([
-            isSetpointWrite ? this.#readFailure(this.#sendSetpoints(change, signal)) : undefined,
-            isEcoWrite ? this.#readFailure(this.#sendEco(isEcoActive, signal)) : undefined,
-        ]);
-        // An "Eco off" goes along with the setpoints.
-        return { setpoints, eco: isEcoWrite ? eco : setpoints };
-    }
-    async #readFailure(write) {
+        this.#recent = this.#recent.filter(({ atMs }) => Date.now() - atMs < settings_1.THERMOSTAT_WRITE_ECHO_MAX_MS);
+        let sent = change;
+        // Built again for every attempt, from what Nest reports by then. Someone can
+        // have changed the rest at the wall.
+        const build = () => {
+            const base = this.#writeBaseState();
+            const write = (0, thermostat_write_1.buildThermostatSetpointWrite)((0, classify_1.toResourceId)(this.deviceId), base, change);
+            sent = (0, thermostat_write_1.readSentChange)(base, change, write);
+            this.#recent.push({ change, atMs: Date.now(), found: this.state, sent: (0, thermostat_write_1.applyChange)(base, sent) });
+            return write;
+        };
         try {
-            await write;
-            return undefined;
+            if ((0, thermostat_write_1.hasSetpoints)(change)) {
+                const write = await this.platform.applyThermostatWrite(build, retries);
+                this.log.info(`${this.identity.name}: ${(0, thermostat_write_1.formatThermostatUpdateLog)(write)}`);
+            }
+            else {
+                build();
+                await this.platform.applyEcoWrite(this.deviceId, change.isEcoActive === true, retries);
+            }
+            return sent;
         }
         catch (error) {
             this.log.debug(`${this.identity.name}: write failed: ${(0, sanitizers_1.sanitizeError)(error)}`);
@@ -323,90 +328,85 @@ class ThermostatAccessory extends base_1.NestAccessory {
     /**
      * What Nest's report says about the write on its way.
      *
-     * A report that shows for the first time what the write asks for can only come
-     * from that write, unless an older one of ours is still to be reported. With
-     * "Eco on" the write is two requests, and the report can be about one of them.
-     * A mode that is neither the one from before nor the one asked for is somebody
-     * else's.
+     * A report that shows for the first time all that the write asks for proves
+     * that Nest took it. A mode that nobody here asked for is somebody else's.
      *
-     * @returns `true` when the write landed, and an error when it must not be sent
-     *   again. An "off" is never given up.
+     * @returns `true` when Nest took the write, and an error when it must not be
+     *   sent again. An "off" is never given up.
      */
     #judge(change) {
-        const before = this.#sentFrom;
-        if (!before) {
-            return false;
-        }
-        const isOneRequest = !change.isEcoActive || !(0, thermostat_write_1.hasSetpoints)(change);
-        if (isOneRequest && (0, thermostat_write_1.isChangeReported)(this.state, change) && !(0, thermostat_write_1.isChangeReported)(before, change)) {
+        // Not when it was so before, or when another write of ours can explain it.
+        const isExplained = this.#recent.some((write) => ((0, thermostat_write_1.isChangeReported)(write.found, change) || (write.change !== change && (0, thermostat_write_1.isChangeReported)(write.sent, change))));
+        if (!isExplained && (0, thermostat_write_1.isChangeReported)(this.state, change)) {
             return true;
         }
-        const { mode } = change;
-        const isOverruled = mode !== undefined && mode !== 'off' && this.state.mode !== undefined
-            && this.state.mode !== before.mode && this.state.mode !== mode;
+        const isOverruled = change.mode !== undefined && change.mode !== 'off' && this.state.mode !== undefined
+            && (0, thermostat_write_1.leaveOutForeign)(change, this.state, this.#recent).mode === undefined;
         return isOverruled && new Error('the mode was changed somewhere else meanwhile');
     }
-    /** Everything, unless it switches on what Nest reports as off. Then somebody can have done that at the wall. */
+    /**
+     * What nobody else has changed since. It never switches on what Nest reports
+     * as off, because somebody can have done that at the wall.
+     */
     #readRepeatable(change) {
-        const isSwitchedOn = (0, thermostat_write_1.hasSetpoints)(change) && this.state.mode === 'off'
-            && (0, thermostat_write_1.applyChange)(this.#writeBaseState(), change).mode !== 'off';
-        const { isEcoActive } = change;
-        return !isSwitchedOn ? change : isEcoActive === undefined ? {} : { isEcoActive };
-    }
-    async #sendEco(ecoOn, signal) {
-        await this.platform.applyEcoWrite(this.deviceId, ecoOn, signal);
-        // Only Observe carries Eco, so without it nothing would ever confirm this.
-        if (this.identity.sources.observe) {
-            this.#awaitEcoEcho(ecoOn);
-        }
-    }
-    async #sendSetpoints(change, signal) {
-        let base = this.#writeBaseState();
-        const isEcoKnown = base.isEcoActive !== undefined;
-        // Built again for every attempt, from what Nest reports by then. Someone can
-        // have changed the rest at the wall.
-        const write = await this.platform.applyThermostatWrite(() => {
-            base = this.#writeBaseState();
-            return (0, thermostat_write_1.buildThermostatSetpointWrite)((0, classify_1.toResourceId)(this.deviceId), base, change);
-        }, signal);
-        this.log.info(`${this.identity.name}: ${(0, thermostat_write_1.formatThermostatUpdateLog)(write)}`);
-        const older = this.#unconfirmedChange;
-        this.#unconfirmedChange = {
-            change: { ...older?.change, ...(0, thermostat_write_1.readSentSetpoints)(base, change, write) },
-            active: (0, thermostat_write_1.readActiveMode)({ mode: write.mode, lastHvacMode: write.standbyMode }),
-            sentAtMs: Date.now(),
-            stale: older ? older.stale ?? this.state : null,
-        };
-        this.#startEchoTimer('change', () => {
-            const isReported = this.#isReported(this.#unconfirmedChange);
-            this.#unconfirmedChange = null;
-            return isReported;
-        });
-        // With Eco unknown, "Eco off" is a precaution that Nest may never echo.
-        if (write.clearEco && isEcoKnown) {
-            this.#awaitEcoEcho(false);
-        }
-        this.#forgetSettledWrites();
+        const ours = (0, thermostat_write_1.leaveOutForeign)(change, this.state, this.#recent);
+        const isSwitchedOn = (0, thermostat_write_1.hasSetpoints)(ours) && this.state.mode === 'off'
+            && (0, thermostat_write_1.applyChange)(this.#writeBaseState(), ours).mode !== 'off';
+        const { isEcoActive } = ours;
+        return !isSwitchedOn ? ours : isEcoActive === undefined ? {} : { isEcoActive };
     }
     /**
      * A write is over, and HomeKit has its answer.
      *
      * HAP now holds the value of each request that was done. One can decide what
      * another shows, as a mode does for the target temperature, so all are shown
-     * again. That also clears the error of a request that failed.
+     * again. That also clears the error of a request that failed. It waits for the
+     * last write, or a slider that is still being dragged would jump back.
      *
      * HAP tells a phone what another one set only after that phone's own answer.
      * With two at once, the last one is left with the older value, so both get the
-     * outcome. A single phone does not, or its slider would jump back.
+     * outcome.
+     *
+     * @param result What Nest took, if that is the newest, or why it failed.
      */
-    #noteAnswered(change, failure) {
-        if (failure && (0, thermostat_write_1.hasSetpoints)(change)) {
-            this.log.warn(`${this.identity.name}: update failed: ${(0, sanitizers_1.sanitizeError)(failure)}`);
+    #noteAnswered(change, result) {
+        if (result instanceof Error && (0, thermostat_write_1.hasSetpoints)(change)) {
+            this.log.warn(`${this.identity.name}: update failed: ${(0, sanitizers_1.sanitizeError)(result)}`);
+        }
+        else if (result && !(result instanceof Error)) {
+            this.#noteTaken(result);
         }
         this.#answeredAtMs = Date.now();
-        const isOutcome = this.#isContested && !this.#isBusy();
-        this.#isContested &&= !isOutcome;
-        this.#refreshSoon(isOutcome);
+        if (!this.#isBusy()) {
+            this.#refreshSoon(this.#isContested);
+            this.#isContested = false;
+        }
+    }
+    /** Show what Nest took until Nest reports it. */
+    #noteTaken(sent) {
+        const { isEcoActive, ...setpoints } = sent;
+        // With Eco unknown, "Eco off" is a precaution that Nest may never echo. Only
+        // Observe carries Eco, so without it nothing would ever confirm it.
+        const isEcoKnown = this.#writeBaseState().isEcoActive !== undefined || !(0, thermostat_write_1.hasSetpoints)(sent);
+        if ((0, thermostat_write_1.hasSetpoints)(sent)) {
+            const older = this.#unconfirmedChange;
+            const change = { ...older?.change, ...setpoints };
+            this.#unconfirmedChange = {
+                change,
+                active: (0, thermostat_write_1.readActiveMode)((0, thermostat_write_1.applyChange)(this.state, change)),
+                sentAtMs: Date.now(),
+                stale: older ? older.stale ?? this.state : null,
+            };
+            this.#startEchoTimer('change', () => {
+                const isReported = this.#isReported(this.#unconfirmedChange);
+                this.#unconfirmedChange = null;
+                return isReported;
+            });
+        }
+        if (isEcoActive !== undefined && isEcoKnown && this.identity.sources.observe) {
+            this.#awaitEcoEcho(isEcoActive);
+        }
+        this.#forgetSettledWrites();
     }
     update(device) {
         super.update(device);

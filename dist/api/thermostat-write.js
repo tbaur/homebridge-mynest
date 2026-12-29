@@ -24,8 +24,9 @@ exports.applyChange = applyChange;
 exports.buildThermostatSetpointWrite = buildThermostatSetpointWrite;
 exports.readOutstandingChange = readOutstandingChange;
 exports.hasOtherSetpoints = hasOtherSetpoints;
-exports.readSentSetpoints = readSentSetpoints;
+exports.readSentChange = readSentChange;
 exports.isChangeReported = isChangeReported;
+exports.leaveOutForeign = leaveOutForeign;
 exports.isSentChangeConfirmed = isSentChangeConfirmed;
 exports.formatThermostatUpdateLog = formatThermostatUpdateLog;
 exports.encodeEcoModeBatchUpdate = encodeEcoModeBatchUpdate;
@@ -186,19 +187,17 @@ function hasOtherSetpoints(state, before) {
     return Object.keys(readOutstandingChange(state, change)).length > 0;
 }
 /**
- * The mode and bounds that a write changed.
+ * A change as Nest will report it, with a bound that had to give way for it.
  *
- * What the change asked for, and a bound that had to give way for it. The rest
- * of the write is what Nest had reported, and that can change at the wall
- * before Nest reports the write.
+ * The rest of the write is what Nest had reported, and that can change at the
+ * wall before Nest reports the write.
  *
  * @param state The state that the write was built on.
  */
-function readSentSetpoints(state, change, write) {
-    const { isEcoActive: _eco, ...setpoints } = change;
-    const asked = applyChange(state, setpoints);
+function readSentChange(state, change, write) {
+    const asked = applyChange(state, change);
     return {
-        ...setpoints,
+        ...change,
         ...readOutstandingChange(asked, {
             targetTemperatureLowC: asked.targetTemperatureLowC === undefined ? undefined : write.targetTemperatureHeatC,
             targetTemperatureHighC: asked.targetTemperatureHighC === undefined ? undefined : write.targetTemperatureCoolC,
@@ -208,10 +207,21 @@ function readSentSetpoints(state, change, write) {
 function isNear(reported, sent) {
     return reported !== undefined && Math.abs(reported - sent) <= SETPOINT_ECHO_TOLERANCE_C;
 }
-/** Whether Nest reports all that a change asks for, so that making it again alters nothing. */
+/** Whether Nest reports all that a change asks for. */
 function isChangeReported(state, change) {
-    return isSentChangeConfirmed(readOutstandingChange(state, change), readActiveMode(applyChange(state, change)))
+    return Object.keys(readOutstandingChange(state, change)).length === 0
         && (change.isEcoActive === undefined || change.isEcoActive === state.isEcoActive);
+}
+/** Leave out what somebody else changed: Nest reports a value for it that no write of ours found or sent. */
+function leaveOutForeign({ mode, lastHvacMode, targetTemperatureLowC, targetTemperatureHighC, isEcoActive }, reported, recent) {
+    const { heat, cool } = readReportedBounds(reported);
+    const isOurs = (values) => (recent.some(({ found, sent }) => isChangeReported(found, values) || isChangeReported(sent, values)));
+    return {
+        ...(mode && isOurs({ mode: reported.mode }) ? { mode, lastHvacMode } : {}),
+        ...(targetTemperatureLowC && isOurs({ targetTemperatureLowC: heat }) ? { targetTemperatureLowC } : {}),
+        ...(targetTemperatureHighC && isOurs({ targetTemperatureHighC: cool }) ? { targetTemperatureHighC } : {}),
+        ...(isEcoActive !== undefined && isOurs({ isEcoActive: reported.isEcoActive }) ? { isEcoActive } : {}),
+    };
 }
 /**
  * Whether Nest has reported everything of a change that a mode runs on.

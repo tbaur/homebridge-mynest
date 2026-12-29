@@ -1329,18 +1329,23 @@ describe('NestTransport loop recovery', () => {
     }
   })
 
-  it.each(['hangs', 'waits for its retry'])('ends a thermostat write that %s, and sends nothing more', async (state) => {
+  it.each([
+    ['is out', 'sent'],
+    ['waits for its retry', 'not sent'],
+  ])('leaves a thermostat write to finish when it gets no retry any more and %s', async (state, expected) => {
     const { fetch: base } = routedFetch({})
     let attempts = 0
+    let accept = (): void => undefined
     const fetch = (async (url: unknown, init: RequestInit = {}) => {
       if (!String(url).includes('BatchUpdateState')) {
         return base(String(url), init)
       }
       attempts++
-      if (state !== 'hangs') {
+      if (state !== 'is out') {
         throw new TypeError('fetch failed')
       }
-      return new Promise<Response>((_resolve, reject) => {
+      return new Promise<Response>((resolve, reject) => {
+        accept = () => resolve(new Response(new Uint8Array(), { status: 200 }))
         init.signal?.addEventListener('abort', () => reject(new Error('aborted')))
       })
     }) as unknown as FetchLike
@@ -1350,13 +1355,14 @@ describe('NestTransport loop recovery', () => {
       signal?.addEventListener('abort', () => resolve())
     }))
 
-    const end = new AbortController()
-    const write = transport.updateEcoMode('DEVICE_0001', true, end.signal).then(() => 'sent', () => 'ended')
+    const retries = new AbortController()
+    const write = transport.updateEcoMode('DEVICE_0001', true, retries.signal).then(() => 'sent', () => 'not sent')
     await waitUntil(() => attempts === 1)
     await waitUntil(() => false, 5)
-    end.abort()
+    retries.abort()
+    accept()
 
-    expect(await write).toBe('ended')
+    expect(await write).toBe(expected)
     expect(attempts).toBe(1)
     transport.stop()
   })

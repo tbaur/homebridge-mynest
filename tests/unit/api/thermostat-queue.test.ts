@@ -7,15 +7,15 @@
  * @fileoverview Which of two overlapping thermostat changes goes out, and when.
  */
 
-import { ThermostatQueue, WritePace, type QueuedWrite, type WriteFailures } from '../../../src/api/thermostat-queue'
+import { ThermostatQueue, WritePace, type QueuedWrite } from '../../../src/api/thermostat-queue'
 import type { ThermostatChange } from '../../../src/api/thermostat-write'
 import { WRITE_HANG_MS } from '../../../src/settings'
 
 interface OpenWrite {
   readonly change: ThermostatChange
-  readonly signal: AbortSignal
+  readonly retries: AbortSignal
   readonly accept: () => void
-  readonly fail: (part?: keyof WriteFailures) => void
+  readonly fail: () => void
 }
 
 describe('ThermostatQueue', () => {
@@ -38,20 +38,13 @@ describe('ThermostatQueue', () => {
     jest.useRealTimers()
   })
 
-  /** Writes stay open until the test answers them. An ended one fails, as a request does. */
+  /** Writes stay open until the test answers them. */
   function createQueue(): ThermostatQueue {
     return new ThermostatQueue({
-      send: (change, signal) => new Promise((resolve) => {
-        const failAll = (message: string): void => resolve({ setpoints: new Error(message), eco: new Error(message) })
-        signal.addEventListener('abort', () => failAll('aborted'))
-        sent.push({
-          change,
-          signal,
-          accept: () => resolve({}),
-          fail: (part) => part ? resolve({ [part]: new Error('Nest 503') }) : failAll('Nest 503'),
-        })
+      send: (change, retries) => new Promise((resolve) => {
+        sent.push({ change, retries, accept: () => resolve(change), fail: () => resolve(new Error('Nest 503')) })
       }),
-      onAnswered: (_change, failure) => { answered.push(failure?.message) },
+      onAnswered: (_change, result) => { answered.push(result instanceof Error ? result.message : undefined) },
       readRepeatable,
     })
   }
@@ -59,10 +52,14 @@ describe('ThermostatQueue', () => {
   const flush = (): Promise<void> => jest.advanceTimersByTimeAsync(0)
 
   function write(label: string, change: ThermostatChange, options: Partial<QueuedWrite> = {}): QueuedWrite {
-    const settle = (failure?: Error): void => { outcomes[label] = failure?.message ?? 'done' }
+    const settle = (failure?: Error): void => { outcomes[label] ??= failure?.message ?? 'done' }
     return { change, requests: [{ ecoOn: change.isEcoActive, settle }], ...options }
   }
   const heat = (celsius: number): ThermostatChange => ({ targetTemperatureLowC: celsius })
+  const scene = (celsius: number): QueuedWrite => ({
+    change: { ...heat(celsius), isEcoActive: true },
+    requests: [...write('target', heat(celsius)).requests, ...eco('eco', true).requests],
+  })
   const off = (label: string): QueuedWrite => write(label, { mode: 'off' })
   const eco = (label: string, isEcoActive: boolean, options: Partial<QueuedWrite> = {}): QueuedWrite => (
     write(label, { isEcoActive }, options)
@@ -88,7 +85,7 @@ describe('ThermostatQueue', () => {
     expect(queue.pending).toEqual({})
   })
 
-  it('ends a write that hangs, and sends what it asked for along with the next one', async () => {
+  it('overtakes a write that hangs, and carries what it asked for', async () => {
     queue.add(write('mode', { mode: 'cool' }))
     await jest.advanceTimersByTimeAsync(WRITE_HANG_MS - 1_000)
     queue.add(write('target', { targetTemperatureHighC: 24 }))
@@ -96,7 +93,7 @@ describe('ThermostatQueue', () => {
     expect(sent).toHaveLength(1)
 
     await jest.advanceTimersByTimeAsync(1)
-    expect(sent[0]?.signal.aborted).toBe(true)
+    expect(sent[0]?.retries.aborted).toBe(true)
     expect(changes()[1]).toEqual({ mode: 'cool', targetTemperatureHighC: 24 })
     expect(outcomes).toEqual({})
     sent[1]?.accept()
@@ -109,11 +106,11 @@ describe('ThermostatQueue', () => {
   it('does not wait at all for a write that has hung for long', async () => {
     queue.add(write('older', heat(21)))
     await jest.advanceTimersByTimeAsync(WRITE_HANG_MS)
-    expect(sent[0]?.signal.aborted).toBe(false)
+    expect(sent[0]?.retries.aborted).toBe(false)
     queue.add(write('newer', heat(22)))
 
     expect(sent).toHaveLength(2)
-    expect(sent[0]?.signal.aborted).toBe(true)
+    expect(sent[0]?.retries.aborted).toBe(true)
   })
 
   it('sends an Off at once, with everything that is still open', async () => {
@@ -122,7 +119,7 @@ describe('ThermostatQueue', () => {
     queue.add(off('off'))
 
     expect(changes()).toEqual([heat(21), { mode: 'off', targetTemperatureLowC: 22 }])
-    expect(sent[0]?.signal.aborted).toBe(true)
+    expect(sent[0]?.retries.aborted).toBe(true)
     sent[1]?.accept()
     await flush()
     expect(outcomes).toEqual({ a: 'done', b: 'done', off: 'done' })
@@ -136,8 +133,8 @@ describe('ThermostatQueue', () => {
     queue.add(eco('eco', true))
     await spoil()
 
-    expect(changes()[1]).toEqual({ mode: 'off', isEcoActive: true })
-    sent[1]?.accept()
+    expect(changes().slice(1)).toEqual([{ mode: 'off' }, { isEcoActive: true }])
+    sent.forEach((write) => write.accept())
     await flush()
     expect(outcomes).toEqual({ off: 'done', eco: 'done' })
   })
@@ -147,141 +144,220 @@ describe('ThermostatQueue', () => {
     await jest.advanceTimersByTimeAsync(WRITE_HANG_MS - 1)
     queue.add(off('second'))
     expect(sent).toHaveLength(1)
-    expect(sent[0]?.signal.aborted).toBe(false)
+    expect(sent[0]?.retries.aborted).toBe(false)
 
     await jest.advanceTimersByTimeAsync(1)
     expect(sent).toHaveLength(2)
   })
 
-  it.each([
-    ['setpoints', { target: 'Nest 503', eco: 'done' }],
-    ['eco', { target: 'done', eco: 'Nest 503' }],
-  ] as const)('answers the other request when Nest refuses only the %s', async (part, expected) => {
-    const { requests } = write('target', heat(22))
-    queue.add({ change: { ...heat(22), isEcoActive: true }, requests: [...requests, ...eco('eco', true).requests] })
-    sent[0]?.fail(part)
-    await flush()
+  describe('a scene that also turns Eco on, which is two requests to Nest', () => {
+    it.each([
+      ['setpoints', 0, { target: 'done' }],
+      ['Eco', 1, { eco: 'done' }],
+    ])('answers the %s as soon as Nest takes them', async (_label, index, expected) => {
+      queue.add(scene(22))
+      expect(changes()).toEqual([heat(22), { isEcoActive: true }])
+      sent[index]?.accept()
+      await flush()
 
-    expect(outcomes).toEqual(expected)
+      expect(outcomes).toEqual(expected)
+    })
+
+    it('carries only the half that Nest has not taken', async () => {
+      queue.add(scene(22))
+      sent[0]?.accept()
+      await jest.advanceTimersByTimeAsync(WRITE_HANG_MS)
+      queue.add(write('high', { targetTemperatureHighC: 27 }))
+
+      expect(changes().slice(2)).toEqual([{ targetTemperatureHighC: 27 }, { isEcoActive: true }])
+    })
+
+    it('sends the half that Nest refused along with the next change', async () => {
+      queue.add(scene(22))
+      queue.add(write('high', { targetTemperatureHighC: 27 }))
+      sent[1]?.fail()
+      sent[0]?.accept()
+      await flush()
+
+      expect(outcomes).toEqual({ target: 'done' })
+      expect(changes().slice(2)).toEqual([{ targetTemperatureHighC: 27 }, { isEcoActive: true }])
+    })
   })
 
-  it('sends only the part that Nest refused along with the next one', async () => {
-    const { requests } = write('target', heat(22))
-    queue.add({ change: { ...heat(22), isEcoActive: true }, requests: [...requests, ...eco('eco', true).requests] })
-    queue.add(write('high', { targetTemperatureHighC: 27 }))
-    sent[0]?.fail('eco')
-    await flush()
-
-    expect(outcomes).toEqual({ target: 'done' })
-    expect(changes()[1]).toEqual({ targetTemperatureHighC: 27, isEcoActive: true })
-  })
-
-  describe('after it ended a write that Nest can still finish', () => {
-    /** An Off that ended a temperature change, and that Nest has taken. */
-    async function endWithOff(): Promise<void> {
+  describe('after it overtook a write', () => {
+    /** An Off that overtook a temperature change, and that Nest has taken. */
+    async function overtakeWithOff(): Promise<void> {
       queue.add(write('target', heat(22)))
-      await jest.advanceTimersByTimeAsync(500)
       queue.add(off('off'))
       sent[1]?.accept()
       await flush()
       expect(outcomes).toEqual({ target: 'done', off: 'done' })
     }
+    const OFF_22 = { mode: 'off', targetTemperatureLowC: 22 }
 
-    it('sends once more what Nest took since', async () => {
-      await endWithOff()
-      await jest.advanceTimersByTimeAsync(WRITE_HANG_MS - 1)
+    it('leaves the request to finish, without a retry', () => {
+      queue.add(write('target', heat(22)))
+      expect(sent[0]?.retries.aborted).toBe(false)
+      queue.add(off('off'))
+
+      expect(sent[0]?.retries.aborted).toBe(true)
+      expect(sent[1]?.retries.aborted).toBe(false)
+    })
+
+    it('sends once more what Nest took before the older one, at once', async () => {
+      await overtakeWithOff()
+      await jest.advanceTimersByTimeAsync(10 * WRITE_HANG_MS)
       expect(sent).toHaveLength(2)
+      sent[0]?.accept()
+      await flush()
 
-      await jest.advanceTimersByTimeAsync(1)
-      expect(changes()[2]).toEqual({ mode: 'off', targetTemperatureLowC: 22 })
+      expect(changes().slice(2)).toEqual([OFF_22])
       sent[2]?.accept()
-      await jest.advanceTimersByTimeAsync(WRITE_HANG_MS * 2)
+      await jest.advanceTimersByTimeAsync(10 * WRITE_HANG_MS)
       expect(sent).toHaveLength(3)
     })
 
-    it('still does when something newer goes out in between, and includes that', async () => {
-      await endWithOff()
-      queue.add(eco('eco', true))
-      sent[2]?.accept()
-      await jest.advanceTimersByTimeAsync(WRITE_HANG_MS)
+    it('sends nothing more when Nest took the older one first', async () => {
+      queue.add(write('target', heat(22)))
+      queue.add(off('off'))
+      sent[0]?.accept()
+      await flush()
+      expect(outcomes).toEqual({ target: 'done' })
+      sent[1]?.accept()
+      await flush()
 
-      expect(changes().slice(2)).toEqual([
-        { isEcoActive: true },
-        { mode: 'off', targetTemperatureLowC: 22, isEcoActive: true },
-      ])
+      expect(sent).toHaveLength(2)
     })
 
-    it('leaves out what HomeKit was told that it failed', async () => {
-      await endWithOff()
-      queue.add(write('cool', { mode: 'cool' }))
-      sent[2]?.fail()
-      await jest.advanceTimersByTimeAsync(WRITE_HANG_MS)
+    it('gives what goes out once more a single attempt', async () => {
+      await overtakeWithOff()
+      sent[0]?.accept()
+      await flush()
 
-      expect(changes()[3]).toEqual({ mode: 'off', targetTemperatureLowC: 22 })
+      expect(sent[2]?.retries.aborted).toBe(true)
     })
 
-    it('waits for the write that is on its way by then', async () => {
-      await endWithOff()
-      await jest.advanceTimersByTimeAsync(WRITE_HANG_MS - 1_000)
-      queue.add(eco('eco', true))
-      await jest.advanceTimersByTimeAsync(2_000)
-      expect(sent).toHaveLength(3)
-      expect(sent[2]?.signal.aborted).toBe(false)
-
+    it('repeats for each of two older ones that Nest takes later', async () => {
+      queue.add(write('first', heat(21)))
+      await jest.advanceTimersByTimeAsync(WRITE_HANG_MS)
+      queue.add(write('second', heat(22)))
+      queue.add(off('off'))
       sent[2]?.accept()
       await flush()
+      sent[1]?.accept()
+      await flush()
+      sent[0]?.accept()
+      await flush()
+      expect(changes().slice(3)).toEqual([OFF_22])
+      sent[3]?.accept()
+      await flush()
+
+      expect(changes().slice(4)).toEqual([OFF_22])
+    })
+
+    it('sends nothing more when Nest did not take the older one', async () => {
+      await overtakeWithOff()
+      sent[0]?.fail()
+      await flush()
+
+      expect(sent).toHaveLength(2)
+    })
+
+    it('includes what Nest took since, and waits for what is on its way', async () => {
+      await overtakeWithOff()
+      queue.add(eco('eco', true))
+      sent[2]?.accept()
+      await flush()
+      queue.add(write('cool', { mode: 'cool' }))
+      sent[0]?.accept()
+      await flush()
       expect(sent).toHaveLength(4)
+      sent[3]?.fail()
+      await flush()
+
+      // The change that failed is not part of it.
+      expect(changes().slice(4)).toEqual([OFF_22, { isEcoActive: true }])
     })
 
     it.each([
       [{ isEcoActive: false }, [{ isEcoActive: false }]],
       [{}, []],
     ])('leaves out what is not safe by then, down to %j', async (safe, repeated) => {
-      await endWithOff()
+      await overtakeWithOff()
       readRepeatable.mockReturnValue(safe)
-      await jest.advanceTimersByTimeAsync(WRITE_HANG_MS)
+      sent[0]?.accept()
+      await flush()
 
-      expect(readRepeatable).toHaveBeenCalledWith({ mode: 'off', targetTemperatureLowC: 22 })
+      expect(readRepeatable).toHaveBeenCalledWith(OFF_22)
       expect(changes().slice(2)).toEqual(repeated)
     })
 
-    it('does not once it stopped', async () => {
-      await endWithOff()
-      queue.stop()
+    it('lets a newer change take over a repeat that hangs, as far as that is safe', async () => {
+      await overtakeWithOff()
+      sent[0]?.accept()
+      await jest.advanceTimersByTimeAsync(WRITE_HANG_MS)
+      readRepeatable.mockReturnValue({ mode: 'off' })
+      queue.add(write('high', { targetTemperatureHighC: 27 }))
 
+      expect(changes()[3]).toEqual({ mode: 'off', targetTemperatureHighC: 27 })
+    })
+
+    it('does nothing any more once it stopped', async () => {
+      await overtakeWithOff()
+      queue.stop()
+      sent[0]?.accept()
+      await flush()
+
+      expect(sent).toHaveLength(2)
       expect(jest.getTimerCount()).toBe(0)
     })
   })
 
   describe('when a report comes before the answer', () => {
-    it('answers a write that landed, and does not send it again', async () => {
+    const TAKEN = (): boolean => true
+
+    it('answers a write that Nest took, and gives it no retry', async () => {
       queue.add(write('mode', { mode: 'heat' }))
       queue.noteReport(() => false)
       expect(outcomes).toEqual({})
-      queue.noteReport((change) => change.mode === 'heat')
+      queue.noteReport(TAKEN)
 
       expect(outcomes).toEqual({ mode: 'done' })
-      expect(sent[0]?.signal.aborted).toBe(true)
-      await flush()
+      expect(sent[0]?.retries.aborted).toBe(true)
       expect(queue.pending).toEqual({})
+      sent[0]?.accept()
+      await flush()
+      expect(sent).toHaveLength(1)
     })
 
-    it('gives up one that must not be sent again, and goes on with the next', () => {
+    it('still sends the newer one once more when Nest takes that write only later', async () => {
       queue.add(write('mode', { mode: 'heat' }))
-      queue.add(write('target', heat(22)))
+      queue.noteReport(TAKEN)
+      queue.add(off('off'))
+      sent[1]?.accept()
+      await flush()
+      sent[0]?.accept()
+      await flush()
+
+      expect(changes()[2]).toEqual({ mode: 'off' })
+    })
+
+    it('gives up a write, and a mode that waits, when somebody changed the mode', () => {
+      queue.add(write('mode', { mode: 'heat' }))
+      queue.add(write('again', { mode: 'heat' }))
+      queue.noteReport(() => new Error('changed somewhere else'))
+
+      expect(outcomes).toEqual({ mode: 'changed somewhere else', again: 'changed somewhere else' })
+      expect(sent).toHaveLength(1)
+    })
+
+    it('goes on with a temperature that waits', () => {
+      queue.add(write('mode', { mode: 'heat' }))
+      queue.add(write('next', heat(22)))
       queue.noteReport(() => new Error('changed somewhere else'))
 
       expect(outcomes).toEqual({ mode: 'changed somewhere else' })
       expect(changes()[1]).toEqual(heat(22))
-    })
-
-    it('does not take the report of an ended write for its own', async () => {
-      queue.add(write('older', { mode: 'heat' }))
-      await jest.advanceTimersByTimeAsync(WRITE_HANG_MS)
-      queue.add(write('newer', { mode: 'heat' }))
-      queue.noteReport(() => true)
-
-      expect(outcomes).toEqual({})
     })
   })
 
@@ -320,7 +396,7 @@ describe('ThermostatQueue', () => {
     expect(Object.keys(outcomes)).toEqual(['a', 'b', 'c'])
     expect(Object.values(outcomes)).not.toContain('done')
     expect(sent).toHaveLength(1)
-    expect(sent[0]?.signal.aborted).toBe(true)
+    expect(sent[0]?.retries.aborted).toBe(true)
     expect(jest.getTimerCount()).toBe(0)
   })
 

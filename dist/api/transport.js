@@ -327,23 +327,23 @@ class NestTransport {
      * @param build Makes the write from what Nest reports now. Called for every
      *   attempt, because one can come half a minute after the last, and someone can
      *   switch the thermostat off in between.
-     * @param signal Ends the write.
+     * @param retries Ends the retries. A request that is out is left to finish.
      * @returns The write that Nest accepted.
      */
-    async updateThermostatSettings(build, signal) {
+    async updateThermostatSettings(build, retries) {
         let write = build();
         await this.#postBatchUpdate(() => {
             write = build();
             return (0, thermostat_write_1.encodeTargetTemperatureBatchUpdate)(write);
-        }, 'cannot write thermostat settings', signal);
+        }, 'cannot write thermostat settings', retries);
         return write;
     }
     /** Push Eco on/off through BatchUpdateState for one thermostat. */
-    async updateEcoMode(resourceId, ecoOn, signal) {
-        await this.#postBatchUpdate(() => (0, thermostat_write_1.encodeEcoModeBatchUpdate)(resourceId, ecoOn), 'cannot write thermostat Eco mode', signal);
+    async updateEcoMode(resourceId, ecoOn, retries) {
+        await this.#postBatchUpdate(() => (0, thermostat_write_1.encodeEcoModeBatchUpdate)(resourceId, ecoOn), 'cannot write thermostat Eco mode', retries);
     }
     /** @param encode Makes the body. Called for every attempt. */
-    async #postBatchUpdate(encode, stoppedMessage, ended) {
+    async #postBatchUpdate(encode, stoppedMessage, retries) {
         if (this.#isStopped) {
             throw new errors_1.ConfigurationError(`Nest transport is stopped; ${stoppedMessage}`);
         }
@@ -351,21 +351,24 @@ class NestTransport {
         // while the current token still works.
         const session = this.#unexpiredSession() ?? await this.#ensureSession();
         const started = Date.now();
-        const signal = AbortSignal.any([this.#abort.signal, ended]);
         try {
             // Retried on transport-level failures only. BatchUpdateState setpoint and
             // Eco writes carry absolute values rather than deltas, so replaying one
             // is safe — and without a retry a single dropped packet silently reverts
             // the user's thermostat change.
-            await (0, retry_1.withRetry)(() => (0, batch_update_1.postBatchUpdateState)({
-                session,
-                endpoints: this.#options.endpoints,
-                body: encode(),
-                signal,
-                fetchImpl: this.#options.fetchImpl,
-            }), {
+            await (0, retry_1.withRetry)(() => {
+                // A sign-in or a wait can have come before this attempt.
+                retries.throwIfAborted();
+                return (0, batch_update_1.postBatchUpdateState)({
+                    session,
+                    endpoints: this.#options.endpoints,
+                    body: encode(),
+                    signal: this.#abort.signal,
+                    fetchImpl: this.#options.fetchImpl,
+                });
+            }, {
                 maxAttempts: settings_1.BATCH_UPDATE_MAX_ATTEMPTS,
-                signal,
+                signal: AbortSignal.any([this.#abort.signal, retries]),
                 isRetryable: (error) => error instanceof errors_1.NetworkError || error instanceof errors_1.TimeoutError,
                 onRetry: (attempt, delayMs, error) => {
                     this.#options.metrics?.retry?.();
@@ -376,8 +379,8 @@ class NestTransport {
             // Success is logged by the accessory with the HomeKit display name.
         }
         catch (error) {
-            // One that the plugin ended itself says nothing about Nest.
-            if (!ended.aborted) {
+            // One that got no attempt says nothing about Nest.
+            if (error !== retries.reason) {
                 this.#options.metrics?.apiRequest?.(Date.now() - started, false, { networked: true });
             }
             // The next write or loop cycle signs in again instead of reusing a

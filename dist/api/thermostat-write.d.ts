@@ -93,17 +93,25 @@ export declare function readOutstandingChange(state: ThermostatState, change: Th
 /** Whether Nest reports another mode or bound than it did. */
 export declare function hasOtherSetpoints(state: ThermostatState, before: ThermostatState): boolean;
 /**
- * The mode and bounds that a write changed.
+ * A change as Nest will report it, with a bound that had to give way for it.
  *
- * What the change asked for, and a bound that had to give way for it. The rest
- * of the write is what Nest had reported, and that can change at the wall
- * before Nest reports the write.
+ * The rest of the write is what Nest had reported, and that can change at the
+ * wall before Nest reports the write.
  *
  * @param state The state that the write was built on.
  */
-export declare function readSentSetpoints(state: ThermostatState, change: ThermostatChange, write: ThermostatSetpointWrite): ThermostatChange;
-/** Whether Nest reports all that a change asks for, so that making it again alters nothing. */
+export declare function readSentChange(state: ThermostatState, change: ThermostatChange, write: ThermostatSetpointWrite): ThermostatChange;
+/** Whether Nest reports all that a change asks for. */
 export declare function isChangeReported(state: ThermostatState, change: ThermostatChange): boolean;
+/** What a write found, and what Nest reports once it took it. */
+export interface RecentWrite {
+    readonly change: ThermostatChange;
+    readonly atMs: number;
+    readonly found: ThermostatState;
+    readonly sent: ThermostatState;
+}
+/** Leave out what somebody else changed: Nest reports a value for it that no write of ours found or sent. */
+export declare function leaveOutForeign({ mode, lastHvacMode, targetTemperatureLowC, targetTemperatureHighC, isEcoActive }: ThermostatChange, reported: ThermostatState, recent: readonly RecentWrite[]): ThermostatChange;
 /**
  * Whether Nest has reported everything of a change that a mode runs on.
  *

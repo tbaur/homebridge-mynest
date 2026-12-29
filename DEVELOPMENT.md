@@ -19,7 +19,7 @@ Two layers, meeting at the platform. Above it, accessories speak HomeKit. Below 
 | `src/api/observe.ts` | HTTP/2 Observe stream |
 | `src/api/framing.ts` / `protobuf.ts` | Length-delimited frames and trait decode |
 | `src/api/thermostat-write.ts` / `batch-update.ts` | Encode + POST Nest BatchUpdateState (setpoints and Eco Mode) |
-| `src/api/thermostat-queue.ts` | The order in which changes to one thermostat reach Nest: one write on its way, one that waits, and what happens when the first hangs |
+| `src/api/thermostat-queue.ts` | The order in which changes to one thermostat reach Nest: one write on its way, one that waits, and what happens to one that was overtaken |
 | `src/api/transport.ts` | Independent REST + Observe run loops (+ thermostat / Eco writes) |
 | `src/api/alarm-feed.ts` | Pure rule for whether the REST Protect alarm feed is live (refresh and answer clocks) |
 | `src/api/sign-in-refusals.ts` | How long to wait after a refused sign-in that can pass (Google's HTTP 403, a session answer that is not usable) |

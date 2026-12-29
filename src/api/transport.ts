@@ -519,12 +519,12 @@ export class NestTransport {
    * @param build Makes the write from what Nest reports now. Called for every
    *   attempt, because one can come half a minute after the last, and someone can
    *   switch the thermostat off in between.
-   * @param signal Ends the write.
+   * @param retries Ends the retries. A request that is out is left to finish.
    * @returns The write that Nest accepted.
    */
   async updateThermostatSettings(
     build: () => ThermostatSetpointWrite,
-    signal: AbortSignal,
+    retries: AbortSignal,
   ): Promise<ThermostatSetpointWrite> {
     let write = build()
     await this.#postBatchUpdate(
@@ -533,22 +533,22 @@ export class NestTransport {
         return encodeTargetTemperatureBatchUpdate(write)
       },
       'cannot write thermostat settings',
-      signal,
+      retries,
     )
     return write
   }
 
   /** Push Eco on/off through BatchUpdateState for one thermostat. */
-  async updateEcoMode(resourceId: string, ecoOn: boolean, signal: AbortSignal): Promise<void> {
+  async updateEcoMode(resourceId: string, ecoOn: boolean, retries: AbortSignal): Promise<void> {
     await this.#postBatchUpdate(
       () => encodeEcoModeBatchUpdate(resourceId, ecoOn),
       'cannot write thermostat Eco mode',
-      signal,
+      retries,
     )
   }
 
   /** @param encode Makes the body. Called for every attempt. */
-  async #postBatchUpdate(encode: () => Buffer, stoppedMessage: string, ended: AbortSignal): Promise<void> {
+  async #postBatchUpdate(encode: () => Buffer, stoppedMessage: string, retries: AbortSignal): Promise<void> {
     if (this.#isStopped) {
       throw new ConfigurationError(`Nest transport is stopped; ${stoppedMessage}`)
     }
@@ -557,7 +557,6 @@ export class NestTransport {
     // while the current token still works.
     const session = this.#unexpiredSession() ?? await this.#ensureSession()
     const started = Date.now()
-    const signal = AbortSignal.any([this.#abort.signal, ended])
 
     try {
       // Retried on transport-level failures only. BatchUpdateState setpoint and
@@ -565,16 +564,20 @@ export class NestTransport {
       // is safe — and without a retry a single dropped packet silently reverts
       // the user's thermostat change.
       await withRetry(
-        () => postBatchUpdateState({
-          session,
-          endpoints: this.#options.endpoints,
-          body: encode(),
-          signal,
-          fetchImpl: this.#options.fetchImpl,
-        }),
+        () => {
+          // A sign-in or a wait can have come before this attempt.
+          retries.throwIfAborted()
+          return postBatchUpdateState({
+            session,
+            endpoints: this.#options.endpoints,
+            body: encode(),
+            signal: this.#abort.signal,
+            fetchImpl: this.#options.fetchImpl,
+          })
+        },
         {
           maxAttempts: BATCH_UPDATE_MAX_ATTEMPTS,
-          signal,
+          signal: AbortSignal.any([this.#abort.signal, retries]),
           isRetryable: (error) => error instanceof NetworkError || error instanceof TimeoutError,
           onRetry: (attempt, delayMs, error) => {
             this.#options.metrics?.retry?.()
@@ -587,8 +590,8 @@ export class NestTransport {
       this.#options.metrics?.apiRequest?.(Date.now() - started, true, { networked: true })
       // Success is logged by the accessory with the HomeKit display name.
     } catch (error) {
-      // One that the plugin ended itself says nothing about Nest.
-      if (!ended.aborted) {
+      // One that got no attempt says nothing about Nest.
+      if (error !== retries.reason) {
         this.#options.metrics?.apiRequest?.(Date.now() - started, false, { networked: true })
       }
       // The next write or loop cycle signs in again instead of reusing a

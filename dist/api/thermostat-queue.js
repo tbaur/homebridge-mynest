@@ -7,30 +7,27 @@
  *
  * @fileoverview The order in which changes to one thermostat reach Nest.
  *
- * Two writes that overlap can land in either order, so a thermostat has one
- * write on its way, and at most one that waits. A change that comes in the
+ * Two writes that overlap can land in either order. So a thermostat has one
+ * write on its way and at most one that waits. A change that comes in the
  * meantime joins the one that waits.
  *
- * The waiting write goes out when the one before it is over. It goes out sooner,
- * and ends the one before it, when that one has been on its way for
- * {@link WRITE_HANG_MS}, and at once when it switches the thermostat off.
+ * The waiting write goes out when the one before it is over. It overtakes that
+ * one after {@link WRITE_HANG_MS}, and at once when it switches the thermostat
+ * off. It then carries what the older one asked for too.
  *
- * Whatever the write before did not get done goes along with the next one. So
- * an "off" is not lost when something newer ends it.
+ * An overtaken write gets no retry, but its request is left to finish. When Nest
+ * takes it after a newer one, it has undone that one, and what Nest took since
+ * then goes out once more.
  *
- * Nest can still finish a write that was ended, and that undoes the newer one.
- * So what Nest took since then goes out once more, {@link WRITE_HANG_MS} after
- * the end.
- *
- * A HomeKit request is answered by the write that carries it. One whose value a
- * newer request replaced on the way shares that answer, because by then HomeKit
- * shows the newer value. An Eco position is different: another switch or a
- * temperature can replace it, so it is reported as failed.
+ * A HomeKit request is done when Nest takes a write that carries it, also when
+ * a newer mode or setpoint replaced its value on the way. A replaced Eco
+ * position fails, because another switch or a temperature can have replaced it.
  */
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ThermostatQueue = exports.WritePace = void 0;
 const errors_1 = require("../errors");
 const settings_1 = require("../settings");
+const thermostat_write_1 = require("./thermostat-write");
 /**
  * Lets only a few writes of a house-wide command out at the same time.
  *
@@ -38,24 +35,23 @@ const settings_1 = require("../settings");
  * an older write does not keep the other rooms waiting.
  */
 class WritePace {
-    #limit;
     #waiting = new Set();
-    #count = 0;
+    #free;
     constructor(limit) {
-        this.#limit = limit;
+        this.#free = limit;
     }
     /** @param retry Runs when a place is free again, if there is none now. */
     take(retry) {
-        if (this.#count >= this.#limit) {
+        if (this.#free === 0) {
             this.#waiting.add(retry);
             return false;
         }
         this.#waiting.delete(retry);
-        this.#count++;
+        this.#free--;
         return true;
     }
     release() {
-        this.#count--;
+        this.#free++;
         this.#waiting.forEach((retry) => retry());
     }
 }
@@ -72,20 +68,24 @@ function join(older, newer) {
         pace: older.pace && newer.pace,
     };
 }
-/** Take a write apart into the rest and Eco. Nest can refuse one and take the other. */
-function split({ change, requests, pace }) {
+/** The requests to Nest that a write takes. "Eco off" goes along with the setpoints, "Eco on" does not. */
+function split({ change, requests }) {
     const { isEcoActive, ...setpoints } = change;
-    const eco = isEcoActive === undefined ? {} : { isEcoActive };
+    if (!isEcoActive || !(0, thermostat_write_1.hasSetpoints)(change)) {
+        return [{ change, requests }];
+    }
     return [
-        ['setpoints', { change: setpoints, requests: requests.filter(({ ecoOn }) => ecoOn === undefined), pace }],
-        ['eco', { change: eco, requests: requests.filter(({ ecoOn }) => ecoOn !== undefined), pace }],
-    ].filter(([, part]) => Object.keys(part.change).length > 0);
+        { change: setpoints, requests: requests.filter(({ ecoOn }) => ecoOn === undefined) },
+        { change: { isEcoActive }, requests: requests.filter(({ ecoOn }) => ecoOn !== undefined) },
+    ];
 }
 class ThermostatQueue {
     #hooks;
-    #current = null;
+    /** The write on its way. It is two requests when it also turns Eco on. */
+    #current = new Set();
+    #overtaken = new Set();
     #waiting = null;
-    /** What Nest took since a write was ended, and when that goes out once more. `null` when none can still land. */
+    /** What goes out once more, because Nest took an overtaken write. */
     #repeat = null;
     #timer;
     #isStopped = false;
@@ -94,7 +94,7 @@ class ThermostatQueue {
     }
     /** Everything that Nest has not answered yet. */
     get pending() {
-        return { ...this.#current?.change, ...this.#waiting?.change };
+        return [...this.#current, this.#waiting].reduce((all, write) => ({ ...all, ...write?.change }), {});
     }
     add(write) {
         // Also when nothing waits: one request can ask for both Eco positions.
@@ -106,119 +106,113 @@ class ThermostatQueue {
         this.#advance();
     }
     /**
-     * Let Nest's report decide the write on its way, when its answer is not there yet.
+     * Let Nest's report decide a write before its answer does.
      *
-     * One that hangs is sent again after half a minute. By then somebody can have
-     * changed the mode at the wall, and that would undo it.
-     *
-     * @param judge Returns `true` when the report shows that the write landed, and
-     *   an error when it must not be sent again.
+     * @param judge Returns `true` when Nest took the write, and an error when
+     *   somebody has changed the mode since. A mode that waits is older than that,
+     *   and it is not an "off", because that one does not wait.
      */
     noteReport(judge) {
-        const write = this.#current;
-        // With a repeat to come, the report can be about a write that was ended.
-        const verdict = write && !this.#repeat && judge(write.change);
-        if (write && verdict) {
-            this.#current = null;
+        for (const write of this.#current) {
+            const verdict = judge(write.change);
             if (verdict === true) {
-                write.end.abort();
-                this.#answer(write);
+                this.#noteTaken(write);
+                this.#overtake(write);
             }
-            else {
-                this.#end(write);
+            else if (verdict) {
                 this.#answer(write, verdict);
+                this.#overtake(write);
+                if (this.#waiting?.change.mode) {
+                    this.#answer(this.#waiting, verdict);
+                    this.#waiting = null;
+                }
             }
-            this.#advance();
         }
+        this.#advance();
     }
-    /** End everything. Nothing is sent after this. */
+    /** Answer everything. Nothing is sent after this. */
     stop() {
         this.#isStopped = true;
         clearTimeout(this.#timer);
-        const open = [this.#current, this.#waiting];
-        this.#current?.end.abort();
-        this.#current = null;
+        const left = [...this.#current, ...(this.#waiting ? [this.#waiting] : [])];
+        this.#current.forEach((write) => this.#overtake(write));
+        this.#overtaken.clear();
         this.#waiting = null;
         this.#repeat = null;
-        for (const write of open) {
-            if (write) {
-                this.#answer(write, new errors_1.ConfigurationError('Nest transport is stopped'));
-            }
-        }
-    }
-    /** When the next write goes out, unless the one on its way is over before that. */
-    #readNextAtMs() {
-        const older = this.#current;
-        if (!this.#waiting) {
-            return older ? Infinity : this.#repeat?.atMs ?? Infinity;
-        }
-        // An older "off" does the same, and ending it would only start it over.
-        const isOffAtOnce = this.#waiting.change.mode === 'off' && older?.change.mode !== 'off';
-        return older && !isOffAtOnce ? older.sentAtMs + settings_1.WRITE_HANG_MS : 0;
+        left.forEach((write) => this.#answer(write, new errors_1.ConfigurationError('Nest transport is stopped')));
     }
     /** Send the next write, if it is its turn. */
     #advance = () => {
         clearTimeout(this.#timer);
-        const waitMs = this.#readNextAtMs() - Date.now();
-        if (waitMs === Infinity) {
+        const older = [...this.#current];
+        const next = this.#waiting ?? (older[0] ? null : this.#takeRepeat());
+        if (!next) {
             return;
         }
+        // An older "off" does the same, and overtaking it would only start it over.
+        const isOffAtOnce = next.change.mode === 'off' && !older.some(({ change }) => change.mode === 'off');
+        const waitMs = older[0] && !isOffAtOnce ? older[0].sentAtMs + settings_1.WRITE_HANG_MS - Date.now() : 0;
         if (waitMs > 0) {
             this.#timer = setTimeout(this.#advance, waitMs);
             // Homebridge owns the process lifetime; this must not hold Node open.
             this.#timer.unref?.();
             return;
         }
-        const older = this.#current;
-        const next = this.#waiting ?? this.#takeRepeat();
-        if (!next || next.pace?.take(this.#advance) === false) {
+        if (next.pace?.take(this.#advance) === false) {
             return;
         }
         this.#waiting = null;
-        this.#current = {
-            ...(older ? join(older, next) : next),
-            sentAtMs: Date.now(),
-            end: new AbortController(),
-        };
-        if (older) {
-            this.#end(older);
-        }
-        void this.#run(this.#current, next.pace);
+        older.forEach((write) => this.#overtake(write));
+        const writes = split([...older.map((write) => this.#readCarried(write)), next].reduce(join));
+        void Promise.all(writes.map((write) => this.#send(write))).then(() => next.pace?.release());
     };
-    /** Stop waiting for a write that has not landed. It still can, and then undoes what Nest takes from now on. */
-    #end(write) {
-        write.end.abort();
-        this.#repeat = { change: this.#repeat?.change ?? {}, atMs: Date.now() + settings_1.WRITE_HANG_MS };
-    }
-    #takeRepeat() {
-        const change = this.#hooks.readRepeatable(this.#repeat?.change ?? {});
-        this.#repeat = null;
-        return Object.keys(change).length > 0 ? { change, requests: [] } : null;
-    }
-    async #run(write, pace) {
-        const failures = await this.#hooks.send(write.change, write.end.signal);
-        pace?.release();
-        // Ended by a newer write, which answers for this one too.
-        if (this.#current !== write) {
-            return;
+    async #send({ change, requests }) {
+        const write = { change, requests, sentAtMs: Date.now(), retries: new AbortController(), since: null };
+        const answer = this.#hooks.send(change, write.retries.signal);
+        this.#current.add(write);
+        if (requests.length === 0) {
+            // Nobody waits for a repeat. It gets one attempt, and that is out by now.
+            write.retries.abort();
         }
-        this.#current = null;
-        for (const [name, part] of split(write)) {
-            if (failures[name] && this.#waiting) {
-                this.#waiting = join(part, this.#waiting);
-            }
-            else {
-                this.#answer(part, failures[name]);
-            }
+        const result = await answer;
+        const isCurrent = this.#current.delete(write);
+        if (isCurrent && !(result instanceof Error)) {
+            this.#noteTaken(write, result);
+        }
+        else if (isCurrent && this.#waiting) {
+            this.#waiting = join(this.#readCarried(write), this.#waiting);
+        }
+        else if (isCurrent) {
+            this.#answer(write, result);
+        }
+        else if (this.#overtaken.delete(write) && !(result instanceof Error)) {
+            this.#repeat = write.since ? { ...this.#repeat, ...write.since } : this.#repeat;
+            this.#answer(write);
         }
         this.#advance();
     }
-    #answer(write, failure) {
-        if (this.#repeat && !failure) {
-            this.#repeat = { ...this.#repeat, change: { ...this.#repeat.change, ...write.change } };
-        }
-        write.requests.forEach((request) => request.settle(failure));
-        this.#hooks.onAnswered(write.change, write.requests.length > 0 ? failure : undefined);
+    #overtake(write) {
+        write.retries.abort();
+        this.#current.delete(write);
+        this.#overtaken.add(write);
+    }
+    #noteTaken(write, sent = write.change) {
+        this.#overtaken.forEach((older) => { older.since = { ...older.since, ...sent }; });
+        this.#repeat &&= { ...this.#repeat, ...sent };
+        this.#answer(write, sent);
+    }
+    /** What the next write takes over from this one. Of a repeat, only what may still go out. */
+    #readCarried(write) {
+        return write.requests.length > 0 ? write : { ...write, change: this.#hooks.readRepeatable(write.change) };
+    }
+    #takeRepeat() {
+        const repeat = this.#readCarried({ change: this.#repeat ?? {}, requests: [] });
+        this.#repeat = null;
+        return Object.keys(repeat.change).length > 0 ? repeat : null;
+    }
+    #answer(write, result) {
+        write.requests.forEach((request) => request.settle(result instanceof Error ? result : undefined));
+        this.#hooks.onAnswered(write.change, result);
     }
 }
 exports.ThermostatQueue = ThermostatQueue;

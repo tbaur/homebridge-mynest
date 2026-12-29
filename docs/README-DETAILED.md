@@ -110,9 +110,9 @@ Every tile answers **No Response** when the plugin cannot vouch for the value, b
 
 It clears on its own when Nest reports again. Nest takes the mode and the setpoints together, so a change is also refused while the plugin does not know the rest: a temperature while the mode is not current, because an old mode could start a system that someone has switched off, and a mode while the setpoints are not current, because old ones would overwrite the real ones. Turning a thermostat Off is always sent.
 
-Changes to a thermostat reach Nest in the order in which they were made. Those that come while one is on its way go out together, so dragging a slider does not queue up every step. A change waits at most four seconds for an older one that hangs, and Off does not wait at all. The plugin then ends the older one and sends both together. Switching Eco on never cancels an Off that is still on its way. A temperature change or an Off that comes right after "Eco on" does replace it, and HomeKit is told that the Eco change failed.
+Changes to a thermostat reach Nest in the order in which they were made. Those that come while one is on its way go out together, so dragging a slider does not queue up every step. A change waits at most four seconds for an older one that hangs, and Off does not wait at all. It then carries what the older one asked for too. Switching Eco on never cancels an Off that is still on its way. A temperature change or an Off that comes right after "Eco on" does replace it, and HomeKit is told that the Eco change failed.
 
-Nest can still finish a change that the plugin ended. So the plugin sends the newer one once more four seconds later. If you press Off in HomeKit while a change is on its way, and somebody turns the thermostat on by hand within those four seconds, it goes off again.
+Nest can still take the older change after the newer one. The plugin then sends the newer one once more, right away. It leaves out what somebody has changed at the thermostat in the meantime, and it does not turn on a thermostat that Nest reports as off.
 
 A mode, setpoint or Eco change that Nest accepts is shown at once. If Nest does not report it back within a minute, the plugin logs that and goes back to what Nest reports.
 

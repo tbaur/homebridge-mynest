@@ -31,13 +31,13 @@ export declare class MyNestPlatform implements DynamicPlatformPlugin {
     /**
      * Send a mode or setpoint write. The caller has checked that control is on.
      *
-     * @param build Makes the write, see {@link NestTransport.updateThermostatSettings}.
-     * @param signal Ends it, when a newer write takes its place.
+     * For the parameters see {@link NestTransport.updateThermostatSettings}.
+     *
      * @returns The write that Nest accepted.
      */
-    applyThermostatWrite(build: () => ThermostatSetpointWrite, signal: AbortSignal): Promise<ThermostatSetpointWrite>;
+    applyThermostatWrite(build: () => ThermostatSetpointWrite, retries: AbortSignal): Promise<ThermostatSetpointWrite>;
     /** Set Eco on one thermostat. The same terms as {@link applyThermostatWrite}. */
-    applyEcoWrite(deviceId: string, ecoOn: boolean, signal: AbortSignal): Promise<void>;
+    applyEcoWrite(deviceId: string, ecoOn: boolean, retries: AbortSignal): Promise<void>;
     /**
      * Set Eco on every published Nest thermostat.
      *

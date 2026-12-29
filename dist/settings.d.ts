@@ -97,7 +97,7 @@ export declare const BATCH_UPDATE_TIMEOUT_MS = 30000;
 export declare const THERMOSTAT_WRITE_ECHO_MAX_MS = 60000;
 /**
  * How long a thermostat write can be on its way before the next one stops
- * waiting for it and takes its place. An "off" does not wait at all.
+ * waiting for it and overtakes it. An "off" does not wait at all.
  *
  * HomeKit gives up after nine seconds. Under half of that, a change that waited
  * still has time for its own answer.

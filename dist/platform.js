@@ -848,16 +848,16 @@ class MyNestPlatform {
     /**
      * Send a mode or setpoint write. The caller has checked that control is on.
      *
-     * @param build Makes the write, see {@link NestTransport.updateThermostatSettings}.
-     * @param signal Ends it, when a newer write takes its place.
+     * For the parameters see {@link NestTransport.updateThermostatSettings}.
+     *
      * @returns The write that Nest accepted.
      */
-    async applyThermostatWrite(build, signal) {
-        return this.#requireTransport().updateThermostatSettings(build, signal);
+    async applyThermostatWrite(build, retries) {
+        return this.#requireTransport().updateThermostatSettings(build, retries);
     }
     /** Set Eco on one thermostat. The same terms as {@link applyThermostatWrite}. */
-    async applyEcoWrite(deviceId, ecoOn, signal) {
-        await this.#requireTransport().updateEcoMode((0, classify_1.toResourceId)(deviceId), ecoOn, signal);
+    async applyEcoWrite(deviceId, ecoOn, retries) {
+        await this.#requireTransport().updateEcoMode((0, classify_1.toResourceId)(deviceId), ecoOn, retries);
     }
     #requireTransport() {
         if (!this.#transport) {
