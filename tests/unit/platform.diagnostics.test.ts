@@ -46,6 +46,8 @@ jest.mock('../../src/api/transport', () => {
           lastObserveFrameAgeSec: 1,
           lastRestSuccessAgeSec: 1,
           isRestAlarmFeedAvailable: true,
+          isObserveDataCurrent: true,
+          isRestDataCurrent: true,
   isDecodeDegraded: false,
           circuitBreaker: {
             rest: { ...closedBreaker },

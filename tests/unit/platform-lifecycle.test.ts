@@ -18,7 +18,12 @@ import type { PlatformAccessory } from 'homebridge'
 import type { NestTransportOptions, TransportStatus } from '../../src/api/transport'
 import { decodeFrame } from '../../src/api/protobuf'
 import { AuthenticationError } from '../../src/errors'
-import { GLOBAL_ECO_DEVICE_ID, PLATFORM_NAME, UUID_PREFIX } from '../../src/settings'
+import {
+  GLOBAL_ECO_DEVICE_ID,
+  PLATFORM_NAME,
+  THERMOSTAT_WRITE_ECHO_MAX_MS,
+  UUID_PREFIX,
+} from '../../src/settings'
 import type { BucketMap } from '../../src/types/nest'
 import { createHomebridgeLogging, FakeHomebridgeApi, FakePlatformAccessory } from '../helpers/homebridge'
 import { TEST_SIGN_IN } from '../helpers/sign-in'
@@ -56,6 +61,8 @@ jest.mock('../../src/api/transport', () => {
         lastObserveFrameAgeSec: null,
         lastRestSuccessAgeSec: 0,
         isRestAlarmFeedAvailable: true,
+        isObserveDataCurrent: true,
+        isRestDataCurrent: true,
         isDecodeDegraded: false,
         circuitBreaker: { rest: { ...closed }, observe: { ...closed } },
         ...status,
@@ -175,6 +182,31 @@ describe('MyNestPlatform lifecycle', () => {
       expect(api.unregistered).toEqual([])
     })
 
+    it('keeps a device whose traits keep arriving just after the burst settles', async () => {
+      // A slow link splits the opening burst. The late half is still a report
+      // from Nest, so two slow reconnects in a row must not add up to a removal.
+      await launch()
+      observeBurst([...thermostat('THERM01'), ...thermostat('THERM02'), ...thermostat('THERM03')], 1)
+
+      for (const frames of [2, 3, 4]) {
+        observeBurst([...thermostat('THERM01'), ...thermostat('THERM02')], frames)
+        options.onTraits(thermostat('THERM03'))
+        jest.advanceTimersByTime(COALESCE_MS)
+      }
+
+      expect(api.unregistered).toEqual([])
+    })
+
+    it('keeps the global Eco switch when its setting cannot be read', async () => {
+      const ecoSwitch = cachedEcoSwitch(true)
+      await launch([ecoSwitch], { exposeGlobalEcoSwitch: 'true' })
+      observeBurst(thermostat('THERM01'), 1)
+
+      expect(api.unregistered).toEqual([])
+      expect(log.warns.join('\n')).toMatch(/Expose Global Eco Switch must be true or false/)
+      await expect(readOn(ecoSwitch)).rejects.toBe(NO_RESPONSE)
+    })
+
     it('removes a cached accessory that two settled snapshots both omit', async () => {
       const gone = cachedAccessory('GONE01', 'protect')
       await launch([gone])
@@ -255,52 +287,323 @@ describe('MyNestPlatform lifecycle', () => {
     })
   })
 
-  describe('the house Eco switch', () => {
-    function cachedEcoSwitch(isOn: boolean): PlatformAccessory {
-      const accessory = new FakePlatformAccessory(
-        'Nest Eco Mode',
-        uuid.generate(`${UUID_PREFIX}${GLOBAL_ECO_DEVICE_ID}`),
-      ) as unknown as PlatformAccessory
-      accessory.context = {
-        deviceId: GLOBAL_ECO_DEVICE_ID,
-        kind: 'thermostat',
-        displayName: 'Nest Eco Mode',
-        synthetic: 'global_eco',
-      }
-      accessory.addService(api.hap.Service.Switch, 'Nest Eco Mode')
-        .getCharacteristic(api.hap.Characteristic.On)
-        .updateValue(isOn)
-      return accessory
+  /** HAPStatus.SERVICE_COMMUNICATION_FAILURE, which the Home app shows as "No Response". */
+  const NO_RESPONSE = -70402
+
+  function cachedEcoSwitch(isOn: boolean): PlatformAccessory {
+    const accessory = new FakePlatformAccessory(
+      'Nest Eco Mode',
+      uuid.generate(`${UUID_PREFIX}${GLOBAL_ECO_DEVICE_ID}`),
+    ) as unknown as PlatformAccessory
+    accessory.context = {
+      deviceId: GLOBAL_ECO_DEVICE_ID,
+      kind: 'thermostat',
+      displayName: 'Nest Eco Mode',
+      synthetic: 'global_eco',
     }
+    accessory.addService(api.hap.Service.Switch, 'Nest Eco Mode')
+      .getCharacteristic(api.hap.Characteristic.On)
+      .updateValue(isOn)
+    return accessory
+  }
 
-    const ecoTraits = (id: string, ecoEnabled: 'ON' | 'OFF') => decodeFrame(buildFrame([
-      ...heatingThermostatTraits(`DEVICE_${id}`),
-      {
-        resourceId: `DEVICE_${id}`,
-        key: 'eco_mode_state',
-        typeName: 'nest.trait.hvac.EcoModeStateTrait',
-        value: { ecoEnabled },
-      },
-    ])).traits
+  function on(accessory: PlatformAccessory) {
+    return accessory.getService(api.hap.Service.Switch)!.getCharacteristic(api.hap.Characteristic.On)
+  }
 
-    const isSwitchOn = (accessory: PlatformAccessory): unknown => accessory
-      .getService(api.hap.Service.Switch)
-      ?.getCharacteristic(api.hap.Characteristic.On).value
+  const readOn = (accessory: PlatformAccessory): Promise<unknown> => on(accessory).handleGetRequest()
 
-    it('keeps the cached position until Observe has settled', async () => {
+  /** A thermostat as Homebridge hands it back after a restart. */
+  function cachedThermostat(id: string): PlatformAccessory {
+    const accessory = cachedAccessory(id, 'thermostat')
+    const { Characteristic, Service } = api.hap
+    const service = accessory.addService(Service.Thermostat, `Cached ${id}`)
+    service.getCharacteristic(Characteristic.CurrentTemperature).updateValue(23)
+    service.getCharacteristic(Characteristic.TargetHeatingCoolingState)
+      .updateValue(Characteristic.TargetHeatingCoolingState.HEAT)
+    service.getCharacteristic(Characteristic.CurrentRelativeHumidity).updateValue(40)
+    accessory.addService(Service.Switch, 'Eco Mode', 'eco').getCharacteristic(Characteristic.On).updateValue(true)
+    return accessory
+  }
+
+  /** The reads and writes the Home app makes on a thermostat. */
+  async function expectNoResponse(accessory: PlatformAccessory): Promise<void> {
+    const { Characteristic, Service } = api.hap
+    const service = accessory.getService(Service.Thermostat)!
+    for (const type of [
+      Characteristic.CurrentTemperature,
+      Characteristic.TargetHeatingCoolingState,
+      Characteristic.TargetTemperature,
+      Characteristic.CurrentRelativeHumidity,
+    ]) {
+      await expect(service.getCharacteristic(type).handleGetRequest()).rejects.toBe(NO_RESPONSE)
+    }
+    await expect(readOn(accessory)).rejects.toBe(NO_RESPONSE)
+
+    const mode = service.getCharacteristic(Characteristic.TargetHeatingCoolingState)
+    const before = mode.value
+    await expect(mode.handleSetRequest(Characteristic.TargetHeatingCoolingState.OFF)).rejects.toBe(NO_RESPONSE)
+    await expect(on(accessory).handleSetRequest(false)).rejects.toBe(NO_RESPONSE)
+    expect(mode.value).toBe(before)
+    expect(on(accessory).value).toBe(true)
+  }
+
+  describe('cached accessories that no device stands behind', () => {
+    const CONTROL = { allowThermostatControl: true, exposeGlobalEcoSwitch: true }
+
+    it('refuses reads and writes before Homebridge has launched and until Nest names the device', async () => {
+      const cached = cachedThermostat('THERM01')
+      const ecoSwitch = cachedEcoSwitch(true)
+      const platform = new MyNestPlatform(log, { platform: PLATFORM_NAME, ...TEST_SIGN_IN, ...CONTROL }, api.asApi())
+      platform.configureAccessory(cached)
+      platform.configureAccessory(ecoSwitch)
+      await expectNoResponse(cached)
+      await expect(readOn(ecoSwitch)).rejects.toBe(NO_RESPONSE)
+      await expect(on(ecoSwitch).handleSetRequest(false)).rejects.toBe(NO_RESPONSE)
+      expect(on(ecoSwitch).value).toBe(true)
+
+      api.emit('didFinishLaunching')
+      await Promise.resolve()
+      await Promise.resolve()
+      jest.advanceTimersByTime(COALESCE_MS)
+      await expectNoResponse(cached)
+
+      observeBurst(ecoTraits('THERM01', 'ON'), 1)
+      const thermostatService = cached.getService(api.hap.Service.Thermostat)!
+      await expect(thermostatService.getCharacteristic(api.hap.Characteristic.CurrentTemperature).handleGetRequest())
+        .resolves.toBe(19.5)
+      await expect(on(cached).handleSetRequest(false)).resolves.toBeUndefined()
+      await expect(readOn(ecoSwitch)).resolves.toBe(true)
+    })
+
+    it('refuses reads and writes while the configuration cannot be used', async () => {
+      const cached = cachedThermostat('THERM01')
+      await launch([cached], { cookies: '' })
+
+      await expectNoResponse(cached)
+    })
+
+    it('refuses reads and writes on an accessory whose context cannot be read', async () => {
+      const cached = cachedThermostat('THERM01')
+      ;(cached as { context?: unknown }).context = undefined
+      await launch([cached], { cookies: '' })
+
+      await expectNoResponse(cached)
+    })
+
+    it('faults smoke and CO on a Protect whose context cannot be read', async () => {
+      const cached = cachedAccessory('PROTECT01', 'protect')
+      ;(cached as { context?: unknown }).context = undefined
+      const { StatusActive } = api.hap.Characteristic
+      const smoke = cached.addService(api.hap.Service.SmokeSensor, 'Smoke')
+      smoke.getCharacteristic(StatusActive).updateValue(true)
+      await launch([cached], { cookies: '' })
+
+      expect(smoke.getCharacteristic(StatusActive).value).toBe(false)
+    })
+
+    it('answers No Response for a cached temperature sensor and Protect temperature', async () => {
+      const sensor = cachedAccessory('SENSOR01', 'thermostat')
+      sensor.context = { deviceId: 'SENSOR01', kind: 'temperature_sensor', displayName: 'Cached SENSOR01' }
+      const protect = cachedAccessory('PROTECT01', 'protect')
+      const { CurrentTemperature } = api.hap.Characteristic
+      const readings = [sensor, protect].map((accessory) => {
+        const reading = accessory.addService(api.hap.Service.TemperatureSensor, 'Temperature')
+          .getCharacteristic(CurrentTemperature)
+        reading.updateValue(21)
+        return reading
+      })
+      await launch([sensor, protect])
+
+      for (const reading of readings) {
+        await expect(reading.handleGetRequest()).rejects.toBe(NO_RESPONSE)
+      }
+    })
+  })
+
+  it('releases the accessories at shutdown, so no timer logs afterwards', async () => {
+    bootBuckets = { topaz: { PROTECT01: { serial_number: 'PROTECT01', smoke_status: 0, co_status: 0 } } }
+    const cached = cachedThermostat('THERM01')
+    await launch([cached], { allowThermostatControl: true })
+    observeBurst(ecoTraits('THERM01', 'ON'), 1)
+    await on(cached).handleSetRequest(false)
+
+    api.emit('shutdown')
+    jest.advanceTimersByTime(THERMOSTAT_WRITE_ECHO_MAX_MS + 1)
+
+    expect(log.warns).toEqual([])
+  })
+
+  describe('a thermostat whose feed is lost', () => {
+    it('answers No Response while the outage lasts, and recovers', async () => {
+      const cached = cachedThermostat('THERM01')
+      await launch([cached], { allowThermostatControl: true })
+      observeBurst(ecoTraits('THERM01', 'ON'), 1)
+      const current = cached.getService(api.hap.Service.Thermostat)!
+        .getCharacteristic(api.hap.Characteristic.CurrentTemperature)
+      await expect(current.handleGetRequest()).resolves.toBe(19.5)
+
+      status = { ...status, isObserveDataCurrent: false }
+      await expect(current.handleGetRequest()).rejects.toBe(NO_RESPONSE)
+      await expect(readOn(cached)).rejects.toBe(NO_RESPONSE)
+
+      status = { ...status, isObserveDataCurrent: true }
+      await expect(current.handleGetRequest()).resolves.toBe(19.5)
+    })
+
+    it('answers No Response after the sign-in is rejected for good', async () => {
+      const cached = cachedThermostat('THERM01')
+      const ecoSwitch = cachedEcoSwitch(true)
+      await launch([cached, ecoSwitch], { allowThermostatControl: true, exposeGlobalEcoSwitch: true })
+      observeBurst(ecoTraits('THERM01', 'ON'), 1)
+
+      options.onFatal(new AuthenticationError())
+
+      const { Characteristic, Service } = api.hap
+      await expect(cached.getService(Service.Thermostat)!
+        .getCharacteristic(Characteristic.CurrentTemperature).handleGetRequest()).rejects.toBe(NO_RESPONSE)
+      await expect(readOn(cached)).rejects.toBe(NO_RESPONSE)
+      await expect(readOn(ecoSwitch)).rejects.toBe(NO_RESPONSE)
+      await expect(on(cached).handleSetRequest(false)).rejects.toBe(NO_RESPONSE)
+      expect(api.unregistered).toEqual([])
+    })
+  })
+
+  describe('Protect services while one transport has not answered', () => {
+    it('keeps the temperature and humidity sensors when REST answers before Observe', async () => {
+      bootBuckets = { topaz: { PROTECT01: { serial_number: 'PROTECT01', smoke_status: 0, co_status: 0 } } }
+      const cached = cachedAccessory('PROTECT01', 'protect')
+      const temperature = cached.addService(api.hap.Service.TemperatureSensor, 'Temperature')
+      const humidity = cached.addService(api.hap.Service.HumiditySensor, 'Humidity')
+      await launch([cached], { exposeProtectTemperature: true })
+
+      expect(cached.getService(api.hap.Service.TemperatureSensor)).toBe(temperature)
+      expect(cached.getService(api.hap.Service.HumiditySensor)).toBe(humidity)
+
+      options.onTraits(decodeFrame(buildFrame([
+        ...protectTraits('DEVICE_PROTECT01'),
+        {
+          resourceId: 'DEVICE_PROTECT01',
+          key: 'temperature',
+          typeName: 'nest.trait.sensor.TemperatureTrait',
+          value: { temperature: { value: { value: 21 } } },
+        },
+      ])).traits)
+      jest.advanceTimersByTime(COALESCE_MS)
+      await expect(temperature.getCharacteristic(api.hap.Characteristic.CurrentTemperature).handleGetRequest())
+        .resolves.toBe(21)
+    })
+
+    it('keeps the occupancy sensor when the first REST answer is empty', async () => {
+      status = { isRestAlarmFeedAvailable: false }
+      const cached = cachedAccessory('PROTECT01', 'protect')
+      const occupancy = cached.addService(api.hap.Service.OccupancySensor, 'Occupancy')
+      await launch([cached])
+      observeBurst(decodeFrame(buildFrame(protectTraits('DEVICE_PROTECT01'))).traits, 1)
+
+      expect(cached.getService(api.hap.Service.OccupancySensor)).toBe(occupancy)
+      expect(occupancy.getCharacteristic(api.hap.Characteristic.StatusActive).value).toBe(false)
+    })
+  })
+
+  const ecoTraits = (id: string, ecoEnabled: 'ON' | 'OFF') => decodeFrame(buildFrame([
+    ...heatingThermostatTraits(`DEVICE_${id}`),
+    {
+      resourceId: `DEVICE_${id}`,
+      key: 'eco_mode_state',
+      typeName: 'nest.trait.hvac.EcoModeStateTrait',
+      value: { ecoEnabled },
+    },
+  ])).traits
+
+  describe('the house Eco switch', () => {
+    const isSwitchOn = (accessory: PlatformAccessory): unknown => on(accessory).value
+
+    it('keeps the cached position, unreadable, until Observe has settled', async () => {
       const ecoSwitch = cachedEcoSwitch(true)
       await launch([ecoSwitch], { exposeGlobalEcoSwitch: true })
 
       expect(isSwitchOn(ecoSwitch)).toBe(true)
+      await expect(readOn(ecoSwitch)).rejects.toBe(NO_RESPONSE)
     })
 
-    it('keeps the cached position while a thermostat has not reported Eco', async () => {
+    it('keeps the cached position, unreadable, while a thermostat has not reported Eco', async () => {
       const ecoSwitch = cachedEcoSwitch(true)
       await launch([ecoSwitch], { exposeGlobalEcoSwitch: true })
 
       observeBurst([...ecoTraits('THERM01', 'ON'), ...thermostat('THERM02')], 1)
 
       expect(isSwitchOn(ecoSwitch)).toBe(true)
+      await expect(readOn(ecoSwitch)).rejects.toBe(NO_RESPONSE)
+    })
+
+    describe('writes', () => {
+      const CONTROL = { allowThermostatControl: true, exposeGlobalEcoSwitch: true }
+
+      it('fails when no thermostat has been named yet', async () => {
+        const ecoSwitch = cachedEcoSwitch(false)
+        await launch([ecoSwitch], CONTROL)
+
+        await expect(on(ecoSwitch).handleSetRequest(true)).rejects.toBe(NO_RESPONSE)
+        expect(on(ecoSwitch).value).toBe(false)
+      })
+
+      it('fails while a known thermostat has not been named yet', async () => {
+        const ecoSwitch = cachedEcoSwitch(false)
+        await launch([ecoSwitch, cachedThermostat('THERM01'), cachedThermostat('THERM02')], CONTROL)
+        options.onObserveSessionStart?.()
+        options.onTraits(thermostat('THERM01'))
+        jest.advanceTimersByTime(COALESCE_MS)
+
+        await expect(on(ecoSwitch).handleSetRequest(true)).rejects.toBe(NO_RESPONSE)
+
+        // Once the list has settled, a leftover from the cache does not block the house.
+        jest.advanceTimersByTime(SETTLE_MS)
+        await expect(on(ecoSwitch).handleSetRequest(true)).resolves.toBeUndefined()
+      })
+
+      it('sends nothing from an older command after a newer one', async () => {
+        const sent: string[] = []
+        const waiting: Array<() => void> = []
+        jest.spyOn(transportModule.NestTransport.prototype, 'updateEcoMode')
+          .mockImplementation((resourceId, ecoOn) => {
+            sent.push(`${resourceId} ${ecoOn ? 'on' : 'off'}`)
+            return new Promise<void>((resolve) => { waiting.push(resolve) })
+          })
+        const ids = ['THERM01', 'THERM02', 'THERM03', 'THERM04']
+        const ecoSwitch = cachedEcoSwitch(false)
+        await launch([ecoSwitch], CONTROL)
+        observeBurst(ids.flatMap((id) => [...ecoTraits(id, 'OFF')]), 1)
+        const single = api.registered.find((accessory) => deviceIds([accessory])[0] === 'THERM03')!
+
+        const settleAll = async (): Promise<void> => {
+          for (let round = 0; round < 20; round++) {
+            waiting.splice(0).forEach((resolve) => resolve())
+            await Promise.resolve()
+          }
+        }
+        const house = on(ecoSwitch).handleSetRequest(true).catch((error: unknown) => error)
+        await Promise.resolve()
+        const one = on(single).handleSetRequest(false)
+        await settleAll()
+
+        // The house command reaches THERM03 last, after the user set it Off.
+        expect(sent.filter((line) => line.startsWith('DEVICE_THERM03'))).toEqual(['DEVICE_THERM03 off'])
+        await expect(one).resolves.toBeUndefined()
+        expect(await house).toBe(NO_RESPONSE)
+
+        const older = on(ecoSwitch).handleSetRequest(true).catch((error: unknown) => error)
+        await Promise.resolve()
+        const newer = on(ecoSwitch).handleSetRequest(false)
+        await settleAll()
+
+        for (const id of ids) {
+          expect(sent.filter((line) => line.startsWith(`DEVICE_${id}`)).at(-1)).toBe(`DEVICE_${id} off`)
+        }
+        await expect(newer).resolves.toBeUndefined()
+        expect(await older).toBe(NO_RESPONSE)
+        expect(on(ecoSwitch).value).toBe(false)
+      })
     })
 
     it('follows Nest once every thermostat has reported Eco', async () => {

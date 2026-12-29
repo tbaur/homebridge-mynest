@@ -24,7 +24,7 @@
  *    about ten minutes. That is presence at ten-minute resolution, and it is
  *    reported as occupancy rather than dressed up as motion.
  */
-import type { AlarmLevel, OccupancySource, ProtectState } from '../types/device';
+import type { AlarmLevel, FeedCurrency, OccupancySource, ProtectState } from '../types/device';
 import type { TopazBucket } from '../types/nest';
 import type { ObserveState } from './observe-state';
 /**
@@ -70,6 +70,8 @@ export declare function readProtectState(options: {
      * Defaults to true for tests that only exercise merge maths.
      */
     restAlarmFeedAvailable?: boolean;
+    /** Defaults to both feeds being current. */
+    isFeedCurrent?: FeedCurrency;
 }): ProtectState;
 /**
  * One debug line with the raw REST fields behind a Protect's summary.

@@ -63,6 +63,9 @@ const SECRET_KEYS = [
     { canonical: 'weave_token', aliases: ['weave_token', 'service_config', 'pairing_token'] },
     // Nest's own name for the refresh material on some session shapes.
     { canonical: 'refresh_token', aliases: ['refresh_token', 'refreshToken'] },
+    // Not a credential, but it identifies the account. The session response and
+    // the error bodies quoted in log lines can carry it.
+    { canonical: 'userid', aliases: ['userid', 'user_id', 'userId'] },
 ];
 /**
  * Cookie attributes and cookie names that carry nothing sensitive.
@@ -86,7 +89,7 @@ const escapeForPattern = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 function rulesForSecret({ canonical, aliases }) {
     const group = aliases.map(escapeForPattern).join('|');
     return [
-        { pattern: new RegExp(`"(?:${group})"\\s*:\\s*"[^"]*"`, 'gi'), replacement: `"${canonical}":"***"` },
+        { pattern: new RegExp(`"(?:${group})"\\s*:\\s*(?:"[^"]*"|[^\\s",{}[\\]]+)`, 'gi'), replacement: `"${canonical}":"***"` },
         { pattern: new RegExp(`\\b(?:${group})\\s*[=:]\\s*"?[^;&\\s"']*`, 'gi'), replacement: `${canonical}=***` },
     ];
 }

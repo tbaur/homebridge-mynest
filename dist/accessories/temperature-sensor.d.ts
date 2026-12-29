@@ -23,5 +23,6 @@ export declare class TemperatureSensorAccessory extends NestAccessory<Temperatur
         };
     }>, log: Logger);
     protected bindCharacteristics(): void;
+    protected onServicesMayChange(): void;
     protected describeState(): string;
 }

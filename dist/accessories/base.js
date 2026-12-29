@@ -37,7 +37,8 @@ class NestAccessory {
     /**
      * True after Nest dropped this device from its inventory while HomeKit
      * still shows it (removal is waiting on its own guards). Readings are then
-     * last-known only, so subclasses mark them inactive or faulted.
+     * last-known only, so subclasses mark them inactive or faulted, or answer
+     * "No Response".
      */
     isUnreported = false;
     /** Last summary emitted, so an unchanged one stays at debug. */
@@ -71,6 +72,25 @@ class NestAccessory {
         this.isUnreported = true;
         this.log.warn(`${this.identity.name}: no longer reported by Nest, marked inactive`);
         this.binder.refresh();
+    }
+    /** Release timers. Called when the platform stops or drops this accessory. */
+    dispose() {
+        // Optional for subclasses.
+    }
+    /**
+     * Answer a HomeKit read with "No Response".
+     *
+     * A thrown `HapStatusError` is the only answer that does not pass for a
+     * reading. In the accessory list HAP replaces it with the characteristic
+     * default, never with null, so room tiles stay.
+     */
+    noResponse = () => {
+        const { HAPStatus, HapStatusError } = this.platform.api.hap;
+        throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    };
+    /** Whether Nest still reports this device and the feed behind a reading is up. */
+    isReadingCurrent(source = 'observe') {
+        return !this.isUnreported && this.platform.isFeedLive(source);
     }
     /**
      * Remove every service this accessory published, before another kind of
@@ -110,15 +130,6 @@ class NestAccessory {
         this.onServicesMayChange();
         this.binder.refresh();
         this.#logSummary();
-    }
-    /**
-     * Bind or remove optional services when Nest state becomes available later.
-     *
-     * Default is a no-op. Protect occupancy and thermostat humidity use this so
-     * a device that starts Observe-only can grow services once REST catches up.
-     */
-    onServicesMayChange() {
-        // Optional for subclasses.
     }
     /**
      * Find an existing service or create it.

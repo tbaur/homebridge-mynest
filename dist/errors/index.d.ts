@@ -164,6 +164,16 @@ export declare class CircuitBreakerError extends NestError {
     get retryAfterMs(): number;
 }
 /**
+ * A thermostat write was dropped because a newer one took its place.
+ *
+ * Not retryable: sending it now would undo the newer change.
+ */
+export declare class WriteReplacedError extends NestError {
+    readonly code = "WRITE_REPLACED";
+    readonly isRetryable = false;
+    constructor();
+}
+/**
  * Whether a failure cannot clear without user action or a plugin update.
  *
  * A rejected credential, a config problem, or a session this plugin cannot

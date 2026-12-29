@@ -25,11 +25,11 @@ HomeKit accessories are unregistered only when Nest has confirmed a device is go
 | REST `app_launch` empty or under half prior size | Treat as truncated; merge present keys; keep missing. Does not refresh the Protect alarm-feed clock |
 | REST `app_launch` omits a key | Two consecutive complete omissions before drop |
 | Observe reconnect empty or under half prior devices | Treat as incomplete; keep prior Observe state |
-| Observe omits a `DEVICE_*` | Two consecutive complete snapshots before prune |
+| Observe omits a `DEVICE_*` | Two consecutive complete snapshots before prune, with no trait from the device in between. A slow link can deliver part of a burst after the snapshot has settled |
 | Observe never connected this session | Do not unregister (REST-only view cannot prove thermostats are gone) |
 | Cached accessory not named by Nest since the restart | Two settled Observe snapshots that both omit it before prune |
 | Device absent from the Observe ∪ REST inventory after the above | Unregister from HomeKit |
-| Rejected sign-in (Google's issueToken answers HTTP 400, 401 or 403 or reports a signed-out cookie, Nest's `issue_jwt` answers HTTP 400 or 401, Nest refuses a session opened less than a minute ago with HTTP 401, or `/session` answers HTTP 400), or a session this plugin cannot use | Stop updates; **keep** accessories. A session in use for longer that Nest refuses is renewed once instead; a refusal of a session that was already replaced is ignored. Any other failure, including HTTP 403 from either Nest host, retries and does not stop the plugin, including when both transports exhaust their budget. Each transport probes again after the cooldown. Recovering needs new cookies and a restart, so unregistering would bounce rooms and automations in the meantime |
+| Rejected sign-in (Google's issueToken answers HTTP 400, 401 or 403 or reports a signed-out cookie, Nest's `issue_jwt` answers HTTP 400 or 401, Nest refuses a session opened less than a minute ago with HTTP 401, or `/session` answers HTTP 400), or a session this plugin cannot use | Stop updates; **keep** accessories. A session in use for longer that Nest refuses is renewed once instead; a refusal of a session that was already replaced is ignored. Any other failure retries and does not stop the plugin. That includes an issueToken answer with no token and no `error`, or with the OAuth codes `server_error` or `temporarily_unavailable`, and HTTP 403 from either Nest host, including when both transports exhaust their budget. Each transport probes again after the cooldown. Recovering needs new cookies and a restart, so unregistering would bounce rooms and automations in the meantime |
 
 Unusable plugin config at startup (a missing or malformed Issue Token URL or Cookies, etc.) **keeps** the cached accessories, for the same reason a rejected sign-in does. A typo, a half-edited `config.json`, or a truncated cookie would otherwise destroy every room assignment, scene membership, and automation target in the Home app — and fixing the config does not bring them back, because HomeKit treats the re-registered accessories as new devices. A config error cannot warrant a more destructive response than a revoked sign-in. The plugin logs why and publishes nothing until it is restarted with a usable config.
 
@@ -56,6 +56,7 @@ A transient failure at startup (DNS, TLS, a timeout, a 5xx) is **not** fatal: it
 - Framing: length-delimited `nest.rpc.StreamBody`. Decode the full framed buffer; do not strip a header and assume success.
 - Frame 0 is often a resource/trait catalog that fails NestMessage decode — ignore it.
 - Later frames are trait snapshots/patches. Nest sends deltas; merge patches into state.
+- Silence is normal on an open stream, so the age of a reading says nothing. Readings count as current while a session that has sent device traits is open, and for 5 minutes after it ends. Then thermostats, Eco switches and temperature sensors answer `SERVICE_COMMUNICATION_FAILURE` to a HomeKit read.
 
 ## Protect occupancy
 
@@ -87,7 +88,9 @@ HVAC state updates arrive over Observe (`target_temperature_settings` / `hvac_co
 
 Plugin flag: `allowThermostatControl` (default **off**). Manual HomeKit setpoint/mode writes clear Nest Eco (`eco_mode_state` OFF) in the same batch when Eco was active.
 
-HomeKit sends a scene's mode and setpoints as separate writes in the same request. The plugin merges the changes that arrive together into one Nest write. A later change builds on the last sent write until Nest reports the sent mode and setpoints, or 60s pass, so it does not resend Nest's older values.
+HomeKit sends a scene's mode and setpoints as separate writes in the same request. The plugin merges the changes that arrive together into one Nest write. A later change builds on the last sent write until Nest reports the sent mode and setpoints, or 60s pass, so it does not resend Nest's older values. HomeKit is shown the sent values for that time. If 60s pass, the plugin logs it and shows what Nest reports. A setpoint without a mode is not sent while the current mode is unknown or the Observe feed is down, because the write carries the mode too.
+
+When a newer write contradicts one that is still waiting for its answer or its retry, the older one is ended and reported to HomeKit as failed. Finishing it would undo the newer change.
 
 > The encode shape was confirmed against a live account with a maintainer-only probe kit (`nest-probe`), which is **not part of this repository** and is not something a user or contributor can run. Treat references to it as provenance for where these findings came from, not as a step to reproduce.
 
@@ -101,7 +104,9 @@ HomeKit has no Eco thermostat mode, so the plugin exposes Eco as a Switch (per t
 
 Eco-only writes were never confirmed against a live account the way setpoints were; enable `allowThermostatControl` only if you are comfortable with live Nest writes on your account.
 
-The optional house-wide switch (`exposeGlobalEcoSwitch`) posts Eco to every live thermostat accessory. It reports success only when every write succeeds. A partial failure is a HomeKit error. HomeKit stays optimistic until Nest's all-Eco aggregate matches, or 45s elapses and the latest Nest aggregate wins. If Nest has not reported an aggregate by then, the switch keeps the written value. Nest has an aggregate only after the Observe snapshot settles and every Observe thermostat has reported Eco. REST-only thermostats are left out of it. Until then the switch keeps its cached value.
+The optional house-wide switch (`exposeGlobalEcoSwitch`) posts Eco to every live thermostat accessory. It reports success only when every write succeeds. A partial failure is a HomeKit error. HomeKit stays optimistic until Nest's all-Eco aggregate matches, or 45s elapses and the latest Nest aggregate wins. Nest has an aggregate only after the Observe snapshot settles and every Observe thermostat has reported Eco. REST-only thermostats are left out of it. Until there is one, a read answers `SERVICE_COMMUNICATION_FAILURE`, and the stored value stays as it was. A write fails while there is no thermostat to write to, or while Nest has not yet named one that HomeKit already has.
+
+The per-thermostat switch shows a sent change until Nest reports it, or 60s pass and Nest's own state is shown again.
 
 ## Homebridge 2 update path
 

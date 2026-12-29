@@ -8,6 +8,7 @@ Install and a short options table live in the [README](../README.md). This page 
 - [How devices appear](#how-devices-appear)
 - [Protect occupancy](#protect-occupancy)
 - [Smoke and CO honesty](#smoke-and-co-honesty)
+- [When readings are not current](#when-readings-are-not-current)
 - [How it works](#how-it-works)
 - [Diagnostics](#diagnostics)
 - [PagerDuty](#pagerduty)
@@ -44,10 +45,10 @@ Install and a short options table live in the [README](../README.md). This page 
 | `name` | `MyNest` | Required by Homebridge. Log prefix for this instance. |
 | `issueToken` | — | Required. The issueToken request URL from a Google sign-in at home.nest.com. Must be on `https://accounts.google.com/o/oauth2/iframerpc`. See [AUTH.md](AUTH.md). |
 | `cookies` | — | Required. The `Cookie` header from the same sign-in. Must include Google's `SID` cookie. See [AUTH.md](AUTH.md). |
-| `allowThermostatControl` | `false` | Opt in to send mode, setpoint, and Eco changes through Nest BatchUpdateState. With this off, HomeKit can still move the tile (Home needs that), but the plugin does not send the change to Nest and moves the tile back. |
-| `exposeGlobalEcoSwitch` | `false` | Publish a Nest Eco Mode switch that sets Eco on every thermostat. Writes still require `allowThermostatControl`. |
+| `allowThermostatControl` | `false` | Opt in to send mode, setpoint, and Eco changes through Nest BatchUpdateState. With this off, the Home app still offers the controls (the tiles need that), but the plugin refuses the change: HomeKit reports that it failed, keeps the old value, and a scene does not count it as done. |
+| `exposeGlobalEcoSwitch` | `false` | Publish a Nest Eco Mode switch that sets Eco on every thermostat. Writes still require `allowThermostatControl`. A value that is neither `true` nor `false` is reported in the log and does not remove the switch. |
 | `exposeProtectOccupancy` | `true` | Occupancy from REST `auto_away` when that field is a boolean and the Protect is not reported as battery-powered. Unknown power does not hide a boolean Nest already sent. See [Protect occupancy](#protect-occupancy). |
-| `exposeProtectTemperature` | `false` | Temperature and humidity measured by each Protect. |
+| `exposeProtectTemperature` | `false` | Temperature and humidity measured by each Protect. A value that is neither `true` nor `false` is reported in the log and does not remove the sensors. |
 | `ignoredDeviceIds` | `[]` | Device IDs or serials to leave out of HomeKit. |
 | `fieldTest` | `false` | Use Nest field-test hosts. |
 | `diagnosticsInterval` | `0` | Seconds between health heartbeats in the log. `0` is off. Otherwise `30`–`86400` (24h). |
@@ -61,9 +62,9 @@ Install and a short options table live in the [README](../README.md). This page 
 
 | Nest device | HomeKit accessory | Notes |
 | --- | --- | --- |
-| Thermostat | Thermostat + Eco Mode switch | Observe is source of truth. Modern thermostats may be missing from REST entirely. Mode, setpoints, and Eco are writable only when `allowThermostatControl` is on. Optional house-wide Eco switch via `exposeGlobalEcoSwitch`. Until Nest reports a temperature, the tile uses 20°C instead of HomeKit's 0°C default. A later real 0°C is kept. When the thermostat follows a Temperature Sensor, its current temperature updates with that sensor. |
+| Thermostat | Thermostat + Eco Mode switch | Observe is source of truth. Modern thermostats may be missing from REST entirely. Mode, setpoints, and Eco are writable only when `allowThermostatControl` is on. Optional house-wide Eco switch via `exposeGlobalEcoSwitch`. Until Nest reports a temperature, the tile uses 20°C instead of HomeKit's 0°C default. A later real 0°C is kept. The mode, activity and setpoints answer No Response until Nest has reported them. When the thermostat follows a Temperature Sensor, its current temperature updates with that sensor. |
 | Nest Protect | Smoke + CO (+ optional occupancy / temp) | Both sensors are always published. A missing REST number faults that sensor. Battery-low status can still come from Observe. The smoke and CO tiles stay inactive while that sensor has no REST number or the REST feed is stale, including when Observe says the Protect is online. |
-| Temperature Sensor | Temperature Sensor | Battery + temperature (`kryptonite`). A missing temperature faults the sensor. HomeKit's 0°C default is not a reading. |
+| Temperature Sensor | Temperature Sensor | Battery + temperature (`kryptonite`). A missing temperature faults the sensor and answers No Response. HomeKit's 0°C default is not a reading. The battery level is left out until Nest reports one. |
 
 Cameras, doorbells, Yale locks, and Home/Away structure switches are out of scope. That list is also in [SECURITY.md](../SECURITY.md).
 
@@ -79,7 +80,7 @@ Occupancy is omitted, rather than shown as a stuck empty house, when:
 
 - the Protect is battery-powered (REST `line_power_present` false, or, when REST omits that field, an Observe `wall_power` trait that does not report `present`)
 - REST lists the Protect and omits `auto_away`
-- the Protect is Observe-only (no REST `auto_away`)
+- the Protect is Observe-only (no REST `auto_away`). A sensor that is already in HomeKit stays, faulted, while REST has not listed the house yet
 - `exposeProtectOccupancy` is off
 
 Unknown power is not a reason to omit occupancy when `auto_away` is already a boolean. The plugin logs when it adds or removes the occupancy sensor, including why a removal happened. A later restart does not repeat that line once the service is already gone.
@@ -97,6 +98,19 @@ The service stays, so rooms and automations keep their targets. An Observe-only 
 If REST later goes down, those tiles stay in HomeKit with the last value, marked inactive and faulted. An `app_launch` that is empty or under half the previous object count does not count as that refresh. Battery-low status can still come from Observe. The smoke and CO tiles stay inactive while the REST feed is stale, including when Observe says the Protect is online.
 
 The plugin does not invent an all-clear from unverified Observe fields.
+
+## When readings are not current
+
+Everything except smoke, CO and Protect occupancy answers **No Response** when the plugin cannot vouch for the value, because a temperature or a mode from hours ago looks the same as a current one:
+
+- After a restart, until Nest has reported the device. Changes made in that time fail instead of being lost. The one exception is a thermostat that is new to HomeKit, whose temperature is the 20°C placeholder until its first reading.
+- When the feed that carries the reading has been down for about five minutes. A short drop, the half-hourly stream recycle and a session renewal are shorter, so they do not show. A device that both feeds report is read from the one that is up. A reading that only REST carries is allowed about 13 minutes without an answer from Nest, because a quiet house can go up to 8 minutes without one.
+- When Nest stops reporting the device, or reports a Protect offline.
+- While the plugin is stopped, because the sign-in was rejected or the config cannot be used.
+
+It clears on its own when Nest reports again. A temperature change is also refused while the thermostat's current mode is not known: Nest takes the mode and the setpoints together, so sending an old mode could start a system that someone has switched off. Changing the mode, including to Off, is still sent.
+
+A mode, setpoint or Eco change that Nest accepts is shown at once. If Nest does not report it back within a minute, the plugin logs that and goes back to what Nest reports.
 
 ## How it works
 
@@ -143,9 +157,10 @@ Each signal covers the whole house. The summary does not name the Protect, so ch
 1. **Google sign-in was rejected.** The account signed out, its password changed, Google ended the session, or a value was copied incompletely. Copy both values again ([AUTH.md](AUTH.md)). If the log says Nest would not issue a token, the account is not an admin of the home; make it an admin in the Google Home app and restart.
 2. **Thermostat missing.** Modern thermostats are Observe-only on some accounts. With default logging the plugin warns within about a minute if Observe produced no frames, and again every five minutes if a connected stream goes quiet. Set `debug: true` for stream detail. From a git checkout you can also run `npm run verify` against the live account. See [DEVELOPMENT.md](../DEVELOPMENT.md).
 3. **Thermostat in Settings but no room tile.** Remove and re-add the **MyNest** child bridge in the Home app (or whatever you set as **Name**), then assign rooms again. Same-UUID republish does not clear Apple Home's stuck presentation.
-4. **Eco / setpoint changes snap back.** Enable **Allow thermostat control**. With control off, HomeKit can still move the UI (required for tiles), but the plugin does not send the change to Nest and moves the tile back.
+4. **Eco / setpoint changes fail or snap back.** Enable **Allow thermostat control**. With control off, the Home app still offers the controls (required for tiles), but the plugin refuses the change. With control on, a log line that says the change was not confirmed means Nest accepted it and did not apply it.
 5. **Protect smoke or CO shows a fault.** REST has no number for that sensor yet, or the REST feed is stale. The tile stays. Turn on `debug` and search the log for `REST topaz` to see the raw `smoke_status` and `co_status`.
 6. **No occupancy, or Occupied in an empty room.** Occupancy is `auto_away` inverted. It is omitted for a battery Protect, a missing `auto_away`, an Observe-only Protect, or `exposeProtectOccupancy` off. With occupancy off, the sensor is not on the Protect and the summary does not say Occupied. A room that stays Occupied while the sensor is published is Nest leaving `auto_away` false; that Protect never logs a later summary with `Unoccupied`. With `debug` on, each `REST topaz` line for it shows `auto_away=false`. See [Protect occupancy](#protect-occupancy).
+7. **No Response.** The plugin has no current data for that device, see [When readings are not current](#when-readings-are-not-current). Look in the log for `Still stopped`, a rejected sign-in, or an `Observe` warning. If a warning says that Nest changed its format, report it.
 
 Restart Homebridge after any `config.json` edit.
 

@@ -26,5 +26,6 @@ export declare class ThermostatAccessory extends NestAccessory<ThermostatState> 
     protected bindCharacteristics(): void;
     protected onServicesMayChange(): void;
     update(device: NestDevice): void;
+    dispose(): void;
     protected describeState(): string;
 }

@@ -137,6 +137,24 @@ describe('GoogleAuth', () => {
     expect(calls).toHaveLength(1)
   })
 
+  it.each([
+    ['server_error', { error: 'server_error' }],
+    ['temporarily_unavailable', { error: 'temporarily_unavailable' }],
+    ['no error at all', {}],
+    ['a null body', null],
+  ])('retries an HTTP 200 answer with %s instead of stopping the plugin', async (_label, body) => {
+    // Only a refusal of the cookies needs new ones. RFC 6749 gives a server
+    // that is failing or busy these two codes, and an answer that carries
+    // neither a token nor an error refuses nothing.
+    const { fetch } = signInFetch([{ body: JSON.stringify(body) }])
+
+    const error = await createAuth(fetch).auth.mintToken().catch((caught: unknown) => caught)
+
+    expect(error).toBeInstanceOf(ApiParseError)
+    expect((error as ApiParseError).isRetryable).toBe(true)
+    expect(isFatalTransportError(error)).toBe(false)
+  })
+
   it.each([400, 401, 403])('treats HTTP %i from issueToken as a rejected sign-in', async (status) => {
     const { fetch } = signInFetch([{ status, body: {} }])
 

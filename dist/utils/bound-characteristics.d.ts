@@ -55,11 +55,17 @@ export declare class CharacteristicBinder {
     bind(service: Service, type: CharacteristicType, read: CharacteristicReader, options?: {
         write?: CharacteristicWriter;
         /**
-         * Throws when the reader has no value. The accessory list turns a throw
-         * into the characteristic default, so smoke and CO must not use this.
-         * They return null, and HAP keeps the cached value.
+         * Throws when the reader has no value, or when {@link isCurrent} says that
+         * its value is not current. The accessory list turns a throw into the
+         * characteristic default, so smoke and CO must not use this. They return
+         * null, and HAP keeps the cached value.
          */
         unavailable?: () => never;
+        /**
+         * Whether the reader's value describes the device now. When it does not, a
+         * HomeKit read goes to {@link unavailable} and `refresh` skips the push.
+         */
+        isCurrent?: () => boolean;
         /**
          * HomeKit read to use when the reader has no value. `refresh` still
          * skips the push, so a missing value does not overwrite the cache.
@@ -79,7 +85,8 @@ export declare class CharacteristicBinder {
      * Readers returning `null`/`undefined` are skipped rather than written as a
      * default. A Nest device that has not reported a trait yet must keep its last
      * known value in HomeKit; substituting `0` would show a thermostat reading
-     * 0 °C or a smoke alarm reporting all-clear on no evidence.
+     * 0 °C or a smoke alarm reporting all-clear on no evidence. A value that is
+     * not current is skipped too, because a push would present it as news.
      *
      * A throwing reader is logged and skipped so one bad mapping cannot stop the
      * rest of the accessory from updating.

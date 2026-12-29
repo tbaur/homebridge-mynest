@@ -67,6 +67,8 @@ const DEFAULT_STATUS: TransportStatus = {
   lastObserveFrameAgeSec: null,
   lastRestSuccessAgeSec: 0,
   isRestAlarmFeedAvailable: true,
+  isObserveDataCurrent: true,
+  isRestDataCurrent: true,
   isDecodeDegraded: false,
   circuitBreaker: {
     rest: {
@@ -119,7 +121,9 @@ jest.mock('../../src/api/transport', () => {
           lastObserveFrameAgeSec: null,
           lastRestSuccessAgeSec: 0,
           isRestAlarmFeedAvailable: true,
-  isDecodeDegraded: false,
+          isObserveDataCurrent: true,
+          isRestDataCurrent: true,
+          isDecodeDegraded: false,
           circuitBreaker: {
             rest: { ...closedBreaker },
             observe: { ...closedBreaker },
@@ -434,10 +438,9 @@ describe('MyNestPlatform', () => {
     })
     flushSync()
 
-    const sent = await platform.applyGlobalEcoWrite(true)
-    expect(sent).toBe(false)
+    // Resolving here told HomeKit that Eco was on for the whole house.
+    await expect(platform.applyGlobalEcoWrite(true)).rejects.toThrow(/no thermostats/)
     expect(harness.updateEcoMode).not.toHaveBeenCalled()
-    expect(log.warns.join('\n')).toMatch(/no thermostats/)
   })
 
   it('refuses a global Eco write when any thermostat fails', async () => {
@@ -463,7 +466,9 @@ describe('MyNestPlatform', () => {
 
     await expect(platform.applyGlobalEcoWrite(true)).rejects.toThrow(/1 of 2/)
     const warns = log.warns.join('\n')
-    expect(warns).toMatch(/THERM0002/)
+    // Named as the user knows it. The hardware id stays out of the warning.
+    expect(warns).toMatch(/Test Thermostat failed: Nest 503/)
+    expect(warns).not.toMatch(/THERM0002/)
     expect(warns).not.toMatch(/HomeKit left unchanged/)
   })
 

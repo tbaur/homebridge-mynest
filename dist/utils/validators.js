@@ -21,8 +21,33 @@ const settings_1 = require("../settings");
 const SETUP_HINT = 'See docs/AUTH.md for how to copy it.';
 /** A cookie header always carries Google's session cookie under this name. */
 const REQUIRED_COOKIE = 'SID';
-function parseBoolean(value, fallback) {
-    return typeof value === 'boolean' ? value : fallback;
+function parseBoolean(value, fallback, title, warnings) {
+    if (typeof value === 'boolean') {
+        return value;
+    }
+    if (value !== undefined && value !== null) {
+        warnings.push(`${title} must be true or false; using ${String(fallback)}`);
+    }
+    return fallback;
+}
+/**
+ * Parse a setting whose "off" removes something from HomeKit.
+ *
+ * Removing a tile also removes its room, scenes and automations, and correcting
+ * the setting does not bring those back. A value such as `"true"` in a
+ * hand-edited config must not do that.
+ *
+ * @returns `undefined` when the value is neither true nor false.
+ */
+function parseExposure(value, title, warnings) {
+    if (typeof value === 'boolean') {
+        return value;
+    }
+    if (value === undefined || value === null) {
+        return false;
+    }
+    warnings.push(`${title} must be true or false; keeping what is in HomeKit`);
+    return undefined;
 }
 /**
  * Validate the issueToken URL.
@@ -130,16 +155,16 @@ function validateConfig(raw) {
         name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : settings_1.PLATFORM_NAME,
         issueToken: parseIssueToken(raw.issueToken),
         cookies: parseCookies(raw.cookies),
-        fieldTest: parseBoolean(raw.fieldTest, false),
-        allowThermostatControl: parseBoolean(raw.allowThermostatControl, false),
-        exposeGlobalEcoSwitch: parseBoolean(raw.exposeGlobalEcoSwitch, false),
-        exposeProtectOccupancy: parseBoolean(raw.exposeProtectOccupancy, true),
-        exposeProtectTemperature: parseBoolean(raw.exposeProtectTemperature, false),
+        fieldTest: parseBoolean(raw.fieldTest, false, 'Field Test', warnings),
+        allowThermostatControl: parseBoolean(raw.allowThermostatControl, false, 'Allow Thermostat Control', warnings),
+        exposeGlobalEcoSwitch: parseExposure(raw.exposeGlobalEcoSwitch, 'Expose Global Eco Switch', warnings),
+        exposeProtectOccupancy: parseBoolean(raw.exposeProtectOccupancy, true, 'Expose Protect Occupancy', warnings),
+        exposeProtectTemperature: parseExposure(raw.exposeProtectTemperature, 'Expose Protect Temperature', warnings),
         ignoredDeviceIds: parseIgnoredIds(raw.ignoredDeviceIds, warnings),
         diagnosticsInterval: parseDiagnosticsInterval(raw.diagnosticsInterval, warnings),
-        structuredLogs: parseBoolean(raw.structuredLogs, false),
-        pagerdutySignals: parseBoolean(raw.pagerdutySignals, false),
-        debug: parseBoolean(raw.debug, false),
+        structuredLogs: parseBoolean(raw.structuredLogs, false, 'Structured Diagnostic Logs', warnings),
+        pagerdutySignals: parseBoolean(raw.pagerdutySignals, false, 'Send Signals to PagerDuty', warnings),
+        debug: parseBoolean(raw.debug, false, 'Debug Logging', warnings),
     };
     if (config.fieldTest) {
         warnings.push('Field Test option points the plugin at Nest\'s field-test servers. Leave it off unless you were told otherwise.');

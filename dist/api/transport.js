@@ -25,6 +25,7 @@ const batch_update_1 = require("./batch-update");
 const thermostat_write_1 = require("./thermostat-write");
 const circuit_breaker_1 = require("./circuit-breaker");
 const alarm_feed_1 = require("./alarm-feed");
+const observe_feed_1 = require("./observe-feed");
 const classify_1 = require("../state/classify");
 const retry_1 = require("../utils/retry");
 const sanitizers_1 = require("../utils/sanitizers");
@@ -83,6 +84,9 @@ class NestTransport {
     /** True once the subscribe loop has started, so its exit can be told apart from startup. */
     #hasRestLoopStarted = false;
     #alarmFeed = new alarm_feed_1.AlarmFeedClock();
+    #observeFeed = new observe_feed_1.ObserveFeedClock();
+    /** Writes in progress, so a newer one can end those it contradicts. */
+    #activeWrites = new Set();
     #wasRestAlarmFeedAvailable = false;
     /** True after this process has logged that the alarm feed went unavailable. */
     #announcedAlarmFeedDown = false;
@@ -140,6 +144,8 @@ class NestTransport {
             lastObserveFrameAgeSec,
             lastRestSuccessAgeSec,
             isRestAlarmFeedAvailable: this.#computeRestAlarmFeedAvailable(),
+            isObserveDataCurrent: !this.#isStopped && this.#observeFeed.isCurrent(Date.now()),
+            isRestDataCurrent: this.#isRestDataCurrent(),
             isDecodeDegraded: this.#isDecodeDegraded,
             circuitBreaker: {
                 rest: this.#restBreaker.getStatus(),
@@ -155,6 +161,12 @@ class NestTransport {
             hasLoopExited: this.#hasRestLoopStarted && !this.#restLoopRunning,
             isBreakerClosed: this.#restBreaker.state === circuit_breaker_1.CircuitState.CLOSED,
         });
+    }
+    #isRestDataCurrent() {
+        const { lastAnsweredAt } = this.#alarmFeed;
+        return !this.#isStopped
+            && lastAnsweredAt !== null
+            && Date.now() - lastAnsweredAt <= settings_1.REST_RESPONSE_STALE_MS + settings_1.FEED_LOSS_GRACE_MS;
     }
     /** Record a REST read that refreshes Protect alarm state. */
     #recordRestRefresh(refresh) {
@@ -264,20 +276,63 @@ class NestTransport {
      * Observe-only thermostats have no REST `/v5/put` path; this is the write
      * Nest's own web app uses. Callers should already have gated on
      * `allowThermostatControl`.
+     *
+     * @throws {WriteReplacedError} When a newer write for the same thermostat
+     *   took this one's place.
      */
     async updateThermostatSettings(write) {
-        await this.#postBatchUpdate((0, thermostat_write_1.encodeTargetTemperatureBatchUpdate)(write), 'cannot write thermostat settings');
+        const { resourceId, mode, targetTemperatureHeatC: heat, targetTemperatureCoolC: cool } = write;
+        const sets = new Map([[`${resourceId}/setpoint`, `${mode} ${heat} ${cool}`]]);
+        if (write.clearEco) {
+            sets.set(`${resourceId}/eco`, 'false');
+        }
+        await this.#runNewestWrite(sets, (signal) => this.#postBatchUpdate((0, thermostat_write_1.encodeTargetTemperatureBatchUpdate)(write), 'cannot write thermostat settings', signal));
     }
-    /** Push Eco on/off through BatchUpdateState for one thermostat. */
+    /**
+     * Push Eco on/off through BatchUpdateState for one thermostat.
+     *
+     * @throws {WriteReplacedError} When a newer write for the same thermostat
+     *   took this one's place.
+     */
     async updateEcoMode(resourceId, ecoOn) {
-        await this.#postBatchUpdate((0, thermostat_write_1.encodeEcoModeBatchUpdate)(resourceId, ecoOn), 'cannot write thermostat Eco mode');
+        const sets = new Map([[`${resourceId}/eco`, String(ecoOn)]]);
+        await this.#runNewestWrite(sets, (signal) => this.#postBatchUpdate((0, thermostat_write_1.encodeEcoModeBatchUpdate)(resourceId, ecoOn), 'cannot write thermostat Eco mode', signal));
     }
-    async #postBatchUpdate(body, stoppedMessage) {
+    /**
+     * Run a write, ending every older one that sets the same thing differently.
+     *
+     * A write can wait seconds for its retry or half a minute for a hung request.
+     * Letting it finish after a newer one would undo what the user asked for last,
+     * and holding the newer one behind it would delay an "off". Writes that agree
+     * are left alone: a scene that turns Eco off and sets a temperature sends
+     * "Eco off" twice.
+     */
+    async #runNewestWrite(sets, write) {
+        for (const older of this.#activeWrites) {
+            const isContradicted = [...sets].some(([setting, value]) => (older.sets.has(setting) && older.sets.get(setting) !== value));
+            if (isContradicted) {
+                older.replaced.abort();
+            }
+        }
+        const active = { sets, replaced: new AbortController() };
+        this.#activeWrites.add(active);
+        try {
+            await write(active.replaced.signal);
+        }
+        catch (error) {
+            throw active.replaced.signal.aborted ? new errors_1.WriteReplacedError() : error;
+        }
+        finally {
+            this.#activeWrites.delete(active);
+        }
+    }
+    async #postBatchUpdate(body, stoppedMessage, replaced) {
         if (this.#isStopped) {
             throw new errors_1.ConfigurationError(`Nest transport is stopped; ${stoppedMessage}`);
         }
         const session = await this.#ensureSession();
         const started = Date.now();
+        const signal = AbortSignal.any([this.#abort.signal, replaced]);
         try {
             // Retried on transport-level failures only. BatchUpdateState setpoint and
             // Eco writes carry absolute values rather than deltas, so replaying one
@@ -287,11 +342,11 @@ class NestTransport {
                 session,
                 endpoints: this.#options.endpoints,
                 body,
-                signal: this.#abort.signal,
+                signal,
                 fetchImpl: this.#options.fetchImpl,
             }), {
                 maxAttempts: settings_1.BATCH_UPDATE_MAX_ATTEMPTS,
-                signal: this.#abort.signal,
+                signal,
                 isRetryable: (error) => error instanceof errors_1.NetworkError || error instanceof errors_1.TimeoutError,
                 onRetry: (attempt, delayMs, error) => {
                     this.#options.metrics?.retry?.();
@@ -572,6 +627,7 @@ class NestTransport {
                     onFrame: (frame) => this.#handleObserveFrame(frame),
                 }), { isFailure: errors_1.isCircuitBreakerFailure });
                 this.#observeSessionOpen = false;
+                this.#observeFeed.noteSessionEnd(Date.now());
                 if (result.reason === 'aborted') {
                     return;
                 }
@@ -593,6 +649,7 @@ class NestTransport {
             }
             catch (error) {
                 this.#observeSessionOpen = false;
+                this.#observeFeed.noteSessionEnd(Date.now());
                 if (this.#isStopped) {
                     return;
                 }
@@ -694,6 +751,7 @@ class NestTransport {
         // long time without one. This counts them only to judge a session productive.
         if (traits.some((trait) => trait.resourceId.startsWith(classify_1.OBSERVE_DEVICE_PREFIX))) {
             this.#decodedDeviceTraitsThisSession++;
+            this.#observeFeed.noteDeviceData();
         }
         if (traits.length > 0) {
             this.#options.onTraits(traits);

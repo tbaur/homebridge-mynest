@@ -51,6 +51,35 @@ describe('validateConfig', () => {
     expect(config.ignoredDeviceIds.size).toBe(0)
   })
 
+  it('says so, and does not guess, when an on/off setting is not true or false', () => {
+    // Reading "true" as off would remove the global Eco switch, and with it
+    // its room, scenes and automations.
+    const { config, warnings } = validateConfig(base({
+      exposeGlobalEcoSwitch: 'true',
+      exposeProtectTemperature: 1,
+      allowThermostatControl: 'true',
+      exposeProtectOccupancy: 'false',
+    }))
+
+    expect(config.exposeGlobalEcoSwitch).toBeUndefined()
+    expect(config.exposeProtectTemperature).toBeUndefined()
+    expect(config.allowThermostatControl).toBe(false)
+    expect(config.exposeProtectOccupancy).toBe(true)
+    expect(warnings).toEqual([
+      'Allow Thermostat Control must be true or false; using false',
+      'Expose Global Eco Switch must be true or false; keeping what is in HomeKit',
+      'Expose Protect Occupancy must be true or false; using true',
+      'Expose Protect Temperature must be true or false; keeping what is in HomeKit',
+    ])
+  })
+
+  it('reads a null on/off setting as not set', () => {
+    const { config, warnings } = validateConfig(base({ exposeGlobalEcoSwitch: null }))
+
+    expect(config.exposeGlobalEcoSwitch).toBe(false)
+    expect(warnings).toEqual([])
+  })
+
   it('clamps a too-short diagnostics interval with a warning', () => {
     const { config, warnings } = validateConfig(base({ diagnosticsInterval: 10 }))
     expect(config.diagnosticsInterval).toBe(30)

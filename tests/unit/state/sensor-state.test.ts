@@ -42,6 +42,28 @@ describe('readTemperatureSensorState', () => {
     expect(read({ current_temperature: 19.5 }, new ObserveState()).temperatureC).toBe(19.5)
   })
 
+  it('names the feed that each reading came from', () => {
+    expect(read({ current_temperature: 30 }).readingSource).toBe('observe')
+    expect(read({ current_temperature: 19.5 }, new ObserveState()).readingSource).toBe('rest')
+  })
+
+  it('prefers a REST reading that is current over an Observe one that is not', () => {
+    const isFeedCurrent = { observe: false, rest: true }
+
+    expect(readTemperatureSensorState({
+      state: observeWithSensor(),
+      resourceId: RESOURCE_ID,
+      kryptonite: { current_temperature: 30 },
+      isFeedCurrent,
+    })).toMatchObject({ temperatureC: 30, readingSource: 'rest' })
+    expect(readTemperatureSensorState({
+      state: observeWithSensor(),
+      resourceId: RESOURCE_ID,
+      kryptonite: { current_temperature: 30 },
+      isFeedCurrent: { observe: false, rest: false },
+    })).toMatchObject({ temperatureC: 18.25, readingSource: 'observe' })
+  })
+
   it('refuses a REST reading outside what a building can produce', () => {
     expect(read({ current_temperature: 1000 }, new ObserveState()).temperatureC).toBeUndefined()
   })

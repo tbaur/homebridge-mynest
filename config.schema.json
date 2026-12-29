@@ -35,7 +35,7 @@
         "title": "Allow thermostat control",
         "type": "boolean",
         "default": false,
-        "description": "Opt in to let HomeKit change thermostat mode, setpoints, and Eco via Nest BatchUpdateState. Off by default so upgrades stay read-only until you enable control. Nest publishes no supported write API, so leave this off unless you want HomeKit driving your HVAC."
+        "description": "Opt in to let HomeKit change thermostat mode, setpoints, and Eco via Nest BatchUpdateState. Off by default so upgrades stay read-only until you enable control; while off, changes made in HomeKit are refused. Nest publishes no supported write API, so leave this off unless you want HomeKit driving your HVAC."
       },
       "exposeGlobalEcoSwitch": {
         "title": "Expose global Eco switch",

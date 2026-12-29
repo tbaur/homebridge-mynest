@@ -81,6 +81,24 @@ describe('buildInventory', () => {
     expect([...inventory.protects.keys()].sort()).toEqual([PROTECT_ID, 'RESTONLY01'])
   })
 
+  it('reads a thermostat from REST while only REST is current', () => {
+    const shared = {
+      shared: { [THERMOSTAT_ID]: { current_temperature: 24, target_temperature_type: 'off' } },
+    }
+    const read = (isFeedCurrent: { observe: boolean, rest: boolean }, from: BucketMap = shared) => buildInventory({
+      observe: observeWithEverything(),
+      buckets: from,
+      ignoredDeviceIds: empty,
+      isFeedCurrent,
+    }).thermostats.get(THERMOSTAT_ID)?.state
+
+    expect(read({ observe: true, rest: true })).toMatchObject({ mode: 'heat', readingSource: 'observe' })
+    expect(read({ observe: false, rest: true }))
+      .toMatchObject({ mode: 'off', currentTemperatureC: 24, readingSource: 'rest' })
+    expect(read({ observe: false, rest: false })).toMatchObject({ mode: 'heat', readingSource: 'observe' })
+    expect(read({ observe: false, rest: true }, {})).toMatchObject({ mode: 'heat', readingSource: 'observe' })
+  })
+
   it('unions both transports without duplicating shared devices', () => {
     const inventory = buildInventory({ observe: observeWithEverything(), buckets, ignoredDeviceIds: empty })
 

@@ -7,10 +7,10 @@
  * @fileoverview Building Nest Temperature Sensor state.
  */
 
-import type { TemperatureSensorState } from '../types/device'
+import type { FeedCurrency, TemperatureSensorState } from '../types/device'
 import type { KryptoniteBucket } from '../types/nest'
 import type { ObserveState } from './observe-state'
-import { isPlausibleTemperature, readNumber, readTemperatureC } from './traits'
+import { pickReading, readNumber, readPlausibleRestTemperature, readTemperatureC } from './traits'
 
 /**
  * Battery percentage at or below which HomeKit is told the battery is low.
@@ -39,8 +39,10 @@ export function readTemperatureSensorState(options: {
   state: ObserveState
   resourceId: string
   kryptonite: KryptoniteBucket | undefined
+  /** Defaults to both feeds being current. */
+  isFeedCurrent?: FeedCurrency
 }): TemperatureSensorState {
-  const { state, resourceId, kryptonite } = options
+  const { state, resourceId, kryptonite, isFeedCurrent } = options
 
   // Range-checked because `battery_level` means percent on a kryptonite bucket
   // but millivolts on a topaz one. Handing HomeKit a millivolt reading would
@@ -49,14 +51,12 @@ export function readTemperatureSensorState(options: {
   const volts = readNumber(state.trait(resourceId, 'battery'), 'assessedVoltage', 'value')
 
   return {
-    temperatureC: readTemperatureC(state.trait(resourceId, 'current_temperature'))
-      ?? readTemperatureC(state.trait(resourceId, 'temperature'))
-      ?? (
-        typeof kryptonite?.current_temperature === 'number'
-        && isPlausibleTemperature(kryptonite.current_temperature)
-          ? kryptonite.current_temperature
-          : undefined
-      ),
+    ...pickReading({
+      observe: readTemperatureC(state.trait(resourceId, 'current_temperature'))
+        ?? readTemperatureC(state.trait(resourceId, 'temperature')),
+      rest: readPlausibleRestTemperature(kryptonite?.current_temperature),
+      isFeedCurrent,
+    }),
     batteryLevel,
     isBatteryLow: resolveLowBattery(batteryLevel, volts),
   }

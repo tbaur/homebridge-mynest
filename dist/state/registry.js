@@ -36,10 +36,10 @@ const REST_DEVICE_BUCKETS = [
  * be exercised against fixtures without any transport.
  */
 function buildInventory(options) {
-    const { observe, buckets, ignoredDeviceIds, restAlarmFeedAvailable = true, } = options;
+    const { observe, buckets, ignoredDeviceIds, restAlarmFeedAvailable = true, isFeedCurrent = { observe: true, rest: true }, } = options;
     const kinds = collectDeviceKinds(observe, buckets);
     const roomNames = mergeRoomNames((0, classify_1.collectObserveRoomNames)(observe), readRestRoomNames(buckets));
-    const comfortTemperatures = readComfortTemperatures(observe, buckets, kinds);
+    const comfortTemperatures = readComfortTemperatures(observe, buckets, kinds, isFeedCurrent);
     const thermostats = new Map();
     const protects = new Map();
     const sensors = new Map();
@@ -50,6 +50,7 @@ function buildInventory(options) {
             deviceId,
             roomNames,
             restAlarmFeedAvailable,
+            isFeedCurrent,
         };
         let device;
         switch (kind) {
@@ -140,7 +141,7 @@ function mergeRoomNames(observe, rest) {
  * Computed up front because it crosses devices: a thermostat's reading may
  * belong to a Temperature Sensor elsewhere in the inventory.
  */
-function readComfortTemperatures(observe, buckets, kinds) {
+function readComfortTemperatures(observe, buckets, kinds, isFeedCurrent) {
     const temperatures = new Map();
     for (const [deviceId, kind] of kinds) {
         if (kind !== 'thermostat') {
@@ -160,6 +161,7 @@ function readComfortTemperatures(observe, buckets, kinds) {
             // which is the several-degree disagreement with the Nest app that this
             // whole feature exists to remove.
             kryptonite: buckets.kryptonite?.[(0, classify_1.toDeviceId)(sensorResourceId)],
+            isFeedCurrent,
         });
         if (sensor.temperatureC !== undefined) {
             temperatures.set(deviceId, sensor.temperatureC);
@@ -229,19 +231,26 @@ function findRestBucket(buckets, deviceId) {
     return merged;
 }
 function buildThermostat(context, comfortTemperatureC) {
-    const { observe, buckets, deviceId } = context;
+    const { observe, buckets, deviceId, isFeedCurrent } = context;
     const resourceId = (0, classify_1.toResourceId)(deviceId);
-    const fromObserve = observe.resource(resourceId)
+    // Whole, not field by field: an old mode beside a current setpoint would be a
+    // state the thermostat was never in.
+    const isRestPreferred = !isFeedCurrent.observe && isFeedCurrent.rest
+        && buckets.shared?.[deviceId] !== undefined;
+    const fromObserve = observe.resource(resourceId) && !isRestPreferred
         ? (0, thermostat_state_1.readThermostatFromObserve)(observe, resourceId, { comfortTemperatureC })
         : undefined;
     const fromRest = (0, thermostat_state_1.readThermostatFromRest)(buckets.shared?.[deviceId], buckets.device?.[deviceId]);
     return {
         identity: buildIdentity(context, 'thermostat'),
-        state: (0, thermostat_state_1.mergeThermostatState)(fromObserve, fromRest),
+        state: {
+            ...(0, thermostat_state_1.mergeThermostatState)(fromObserve, fromRest),
+            readingSource: fromObserve ? 'observe' : 'rest',
+        },
     };
 }
 function buildProtect(context) {
-    const { observe, buckets, deviceId, restAlarmFeedAvailable } = context;
+    const { observe, buckets, deviceId, restAlarmFeedAvailable, isFeedCurrent } = context;
     return {
         identity: buildIdentity(context, 'protect'),
         state: (0, protect_state_1.readProtectState)({
@@ -249,17 +258,19 @@ function buildProtect(context) {
             resourceId: (0, classify_1.toResourceId)(deviceId),
             topaz: buckets.topaz?.[deviceId],
             restAlarmFeedAvailable,
+            isFeedCurrent,
         }),
     };
 }
 function buildTemperatureSensor(context) {
-    const { observe, buckets, deviceId } = context;
+    const { observe, buckets, deviceId, isFeedCurrent } = context;
     return {
         identity: buildIdentity(context, 'temperature_sensor'),
         state: (0, sensor_state_1.readTemperatureSensorState)({
             state: observe,
             resourceId: (0, classify_1.toResourceId)(deviceId),
             kryptonite: buckets.kryptonite?.[deviceId],
+            isFeedCurrent,
         }),
     };
 }

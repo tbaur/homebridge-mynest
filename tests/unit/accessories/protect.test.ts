@@ -11,6 +11,7 @@
  * these tests pin down both what is published and what deliberately is not.
  */
 
+import type { PlatformAccessory } from 'homebridge'
 import { ProtectAccessory } from '../../../src/accessories/protect'
 import type { DeviceOfKind, ProtectState } from '../../../src/types/device'
 import {
@@ -518,6 +519,69 @@ describe('ProtectAccessory', () => {
     const { accessory } = build(clear, { exposeProtectTemperature: true })
 
     expect(hasService(accessory, Service.TemperatureSensor)).toBe(false)
+  })
+
+  describe('temperature and humidity readings that are not current', () => {
+    const climate: ProtectState = { ...clear, temperatureC: 20.5, humidity: 45 }
+    const request = (accessory: PlatformAccessory, service: unknown, type: unknown): Promise<unknown> => accessory
+      .getService(service as never)!
+      .getCharacteristic(type as never)
+      .handleGetRequest()
+
+    it('answers No Response while the feed is down', async () => {
+      const { accessory, platform } = build(climate, { exposeProtectTemperature: true })
+      jest.mocked(platform.isFeedLive).mockReturnValue(false)
+
+      await expect(request(accessory, Service.TemperatureSensor, Characteristic.CurrentTemperature))
+        .rejects.toBe(-70402)
+      await expect(request(accessory, Service.HumiditySensor, Characteristic.CurrentRelativeHumidity))
+        .rejects.toBe(-70402)
+    })
+
+    it('answers No Response once Nest reports the Protect offline', async () => {
+      const { accessory } = build({ ...climate, isOnline: false }, { exposeProtectTemperature: true })
+
+      await expect(request(accessory, Service.TemperatureSensor, Characteristic.CurrentTemperature))
+        .rejects.toBe(-70402)
+    })
+
+    it('keeps the sensors when a reading is missing, so rooms and automations survive', async () => {
+      const { accessory, handler, device } = build(climate, { exposeProtectTemperature: true })
+
+      handler.update({ ...device, state: clear })
+
+      await expect(request(accessory, Service.TemperatureSensor, Characteristic.CurrentTemperature))
+        .rejects.toBe(-70402)
+      await expect(request(accessory, Service.HumiditySensor, Characteristic.CurrentRelativeHumidity))
+        .rejects.toBe(-70402)
+    })
+
+    it('keeps the sensors when the setting cannot be read', () => {
+      const { accessory, device, platform } = build(climate, { exposeProtectTemperature: true })
+      new ProtectAccessory(
+        { ...platform, resolvedConfig: { ...platform.resolvedConfig, exposeProtectTemperature: undefined } } as never,
+        accessory,
+        device,
+        createRecordingLogger(),
+      )
+
+      expect(hasService(accessory, Service.TemperatureSensor)).toBe(true)
+      expect(hasService(accessory, Service.HumiditySensor)).toBe(true)
+    })
+  })
+
+  it('keeps a cached occupancy sensor, faulted, while REST has not answered yet', () => {
+    const { accessory, read, log } = build(
+      { ...clear, smoke: undefined, carbonMonoxide: undefined, isOccupied: undefined, isAlarmFeedStale: undefined, occupancySource: 'unavailable_rest_stale' },
+      {},
+      { seedOccupancy: true },
+    )
+
+    expect(hasService(accessory, Service.OccupancySensor)).toBe(true)
+    expect(read(Service.OccupancySensor, Characteristic.StatusActive)).toBe(false)
+    expect(read(Service.OccupancySensor, Characteristic.StatusFault))
+      .toBe(Characteristic.StatusFault.GENERAL_FAULT)
+    expect(log.infos.join('\n')).not.toMatch(/removed occupancy sensor/)
   })
 
   it('pushes new alarm state into HomeKit', () => {

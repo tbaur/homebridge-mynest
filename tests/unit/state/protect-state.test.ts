@@ -141,6 +141,16 @@ describe('resolveOccupancy', () => {
     })
   })
 
+  it('does not call a Protect Observe-only while REST has not listed the house', () => {
+    // An empty first answer from REST names no Protect at all. Reading that as
+    // "not in the REST list" removed every occupancy sensor in the house.
+    expect(resolveOccupancy({
+      topaz: undefined,
+      isLinePowered: true,
+      restAlarmFeedAvailable: false,
+    })).toEqual({ occupancySource: 'unavailable_rest_stale' })
+  })
+
   it('names the missing auto_away when REST is down and there is no verdict to keep', () => {
     expect(resolveOccupancy({
       topaz: { serial_number: 'X' },

@@ -33,19 +33,19 @@ exports.LOW_BATTERY_VOLTS = 2.6;
  * which Observe reports only as a raw cell voltage.
  */
 function readTemperatureSensorState(options) {
-    const { state, resourceId, kryptonite } = options;
+    const { state, resourceId, kryptonite, isFeedCurrent } = options;
     // Range-checked because `battery_level` means percent on a kryptonite bucket
     // but millivolts on a topaz one. Handing HomeKit a millivolt reading would
     // trip HAP's 0-100 clamp and warn on every push.
     const batteryLevel = readPercentage((0, traits_1.readNumber)(kryptonite, 'battery_level'));
     const volts = (0, traits_1.readNumber)(state.trait(resourceId, 'battery'), 'assessedVoltage', 'value');
     return {
-        temperatureC: (0, traits_1.readTemperatureC)(state.trait(resourceId, 'current_temperature'))
-            ?? (0, traits_1.readTemperatureC)(state.trait(resourceId, 'temperature'))
-            ?? (typeof kryptonite?.current_temperature === 'number'
-                && (0, traits_1.isPlausibleTemperature)(kryptonite.current_temperature)
-                ? kryptonite.current_temperature
-                : undefined),
+        ...(0, traits_1.pickReading)({
+            observe: (0, traits_1.readTemperatureC)(state.trait(resourceId, 'current_temperature'))
+                ?? (0, traits_1.readTemperatureC)(state.trait(resourceId, 'temperature')),
+            rest: (0, traits_1.readPlausibleRestTemperature)(kryptonite?.current_temperature),
+            isFeedCurrent,
+        }),
         batteryLevel,
         isBatteryLow: resolveLowBattery(batteryLevel, volts),
     };

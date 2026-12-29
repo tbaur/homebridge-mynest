@@ -206,6 +206,20 @@ export class CircuitBreakerError extends NestError {
 }
 
 /**
+ * A thermostat write was dropped because a newer one took its place.
+ *
+ * Not retryable: sending it now would undo the newer change.
+ */
+export class WriteReplacedError extends NestError {
+  readonly code = 'WRITE_REPLACED'
+  readonly isRetryable = false
+
+  constructor() {
+    super('replaced by a newer change')
+  }
+}
+
+/**
  * Whether a failure cannot clear without user action or a plugin update.
  *
  * A rejected credential, a config problem, or a session this plugin cannot

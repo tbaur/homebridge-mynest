@@ -69,6 +69,7 @@ export function readIntFlag(source: unknown, ...path: readonly string[]): boolea
  */
 
 import { MAX_REPORTED_TEMPERATURE_C, MIN_REPORTED_TEMPERATURE_C } from '../settings'
+import type { FeedCurrency, ReadingSource } from '../types/device'
 export function readIndirectFloat(source: unknown, ...path: readonly string[]): number | undefined {
   return readNumber(source, ...path, 'value')
 }
@@ -103,6 +104,33 @@ export function isPlausibleTemperature(celsius: number): boolean {
   // duplicating the bounds as literals let the reader and the published range
   // disagree at exactly the boundary they are meant to share.
   return celsius >= MIN_REPORTED_TEMPERATURE_C && celsius <= MAX_REPORTED_TEMPERATURE_C
+}
+
+/**
+ * Choose between the two feeds' readings of one temperature.
+ *
+ * Observe wins, because it is the live push channel, unless only the REST
+ * reading is current.
+ */
+export function pickReading(options: {
+  observe: number | undefined
+  rest: number | undefined
+  isFeedCurrent?: FeedCurrency
+}): { temperatureC?: number, readingSource?: ReadingSource } {
+  const { observe, rest, isFeedCurrent } = options
+  const isRestPreferred = isFeedCurrent?.observe === false && isFeedCurrent.rest
+
+  if (observe !== undefined && !(isRestPreferred && rest !== undefined)) {
+    return { temperatureC: observe, readingSource: 'observe' }
+  }
+  return rest === undefined ? {} : { temperatureC: rest, readingSource: 'rest' }
+}
+
+/** A temperature from a REST bucket, when it is one a building can produce. */
+export function readPlausibleRestTemperature(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && isPlausibleTemperature(value)
+    ? value
+    : undefined
 }
 
 /** An enum protobufjs rendered as its symbolic name. */

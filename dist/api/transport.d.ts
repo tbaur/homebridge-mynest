@@ -116,6 +116,17 @@ export interface TransportStatus {
      */
     readonly isRestAlarmFeedAvailable: boolean;
     /**
+     * Whether readings that came from Observe may be shown as current. Decided by
+     * {@link ObserveFeedClock}.
+     */
+    readonly isObserveDataCurrent: boolean;
+    /**
+     * Whether readings other than Protect alarms that came from REST may be shown
+     * as current. Looser than {@link isRestAlarmFeedAvailable}: an alarm that may
+     * be stale is marked at once, a temperature is not worth a flapping tile.
+     */
+    readonly isRestDataCurrent: boolean;
+    /**
      * True while most recent Observe frames fail to decode.
      *
      * Surfaced so health can go degraded: the stream still reports `connected`
@@ -152,9 +163,17 @@ export declare class NestTransport {
      * Observe-only thermostats have no REST `/v5/put` path; this is the write
      * Nest's own web app uses. Callers should already have gated on
      * `allowThermostatControl`.
+     *
+     * @throws {WriteReplacedError} When a newer write for the same thermostat
+     *   took this one's place.
      */
     updateThermostatSettings(write: ThermostatSetpointWrite): Promise<void>;
-    /** Push Eco on/off through BatchUpdateState for one thermostat. */
+    /**
+     * Push Eco on/off through BatchUpdateState for one thermostat.
+     *
+     * @throws {WriteReplacedError} When a newer write for the same thermostat
+     *   took this one's place.
+     */
     updateEcoMode(resourceId: string, ecoOn: boolean): Promise<void>;
     /** Stop both loops and release the session. */
     stop(): void;

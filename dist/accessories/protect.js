@@ -149,7 +149,10 @@ class ProtectAccessory extends base_1.NestAccessory {
      * not reported it offline, and the REST feed is fresh.
      */
     #isAlarmReadingLive() {
-        return this.state.isOnline !== false && this.state.isAlarmFeedStale !== true && !this.isUnreported;
+        return this.state.isOnline !== false
+            && this.state.occupancySource === 'auto_away'
+            && this.state.isAlarmFeedStale !== true
+            && !this.isUnreported;
     }
     /**
      * Battery is reported on the smoke and CO tiles.
@@ -165,13 +168,19 @@ class ProtectAccessory extends base_1.NestAccessory {
      *
      * The setting, a real Nest verdict, and a last verdict held through a REST
      * outage all have to agree. A disabled setting leaves the service off even
-     * when Nest still has `auto_away`.
+     * when Nest still has `auto_away`. A sensor from before a restart stays while
+     * REST has not listed the house, because that is no verdict either way.
      */
     #isOccupancyPublished() {
-        return this.config.exposeProtectOccupancy
-            && this.state.isOccupied !== undefined
-            && (this.state.occupancySource === 'auto_away'
-                || this.state.occupancySource === 'unavailable_rest_stale');
+        const { isOccupied, occupancySource } = this.state;
+        if (!this.config.exposeProtectOccupancy) {
+            return false;
+        }
+        if (isOccupied === undefined) {
+            return occupancySource === 'unavailable_rest_stale'
+                && this.accessory.getService(this.platform.Service.OccupancySensor) !== undefined;
+        }
+        return occupancySource === 'auto_away' || occupancySource === 'unavailable_rest_stale';
     }
     /**
      * Publish occupancy only where Nest actually reports it.
@@ -230,29 +239,40 @@ class ProtectAccessory extends base_1.NestAccessory {
      * one: HomeKit defines the two separately, and adding the characteristic
      * where it does not belong makes HAP log a warning for every Protect in the
      * house at every startup.
+     *
+     * A missing reading adds no service and removes none. REST answers before
+     * Observe at every startup, so a Protect has no humidity at first, and
+     * removing the sensor then would drop its room and automations.
      */
     #bindTemperature() {
         const { Characteristic, Service: HapService } = this.platform;
-        if (!this.config.exposeProtectTemperature) {
+        if (this.config.exposeProtectTemperature === false) {
             this.removeService(HapService.TemperatureSensor);
             this.removeService(HapService.HumiditySensor);
             return;
         }
-        if (this.state.temperatureC === undefined) {
-            this.removeService(HapService.TemperatureSensor);
+        if (this.config.exposeProtectTemperature === undefined) {
+            return;
         }
-        else {
+        if (this.state.temperatureC !== undefined) {
             const service = this.resolveService(HapService.TemperatureSensor);
             service.setCharacteristic(Characteristic.Name, `${this.identity.name} Temperature`);
-            this.binder.bind(service, Characteristic.CurrentTemperature, () => this.state.temperatureC);
+            this.binder.bind(service, Characteristic.CurrentTemperature, () => this.state.temperatureC, {
+                isCurrent: () => this.#isClimateCurrent(this.state.temperatureSource),
+                unavailable: this.noResponse,
+            });
         }
-        if (this.state.humidity === undefined) {
-            this.removeService(HapService.HumiditySensor);
-            return;
+        if (this.state.humidity !== undefined) {
+            const humidity = this.resolveService(HapService.HumiditySensor);
+            humidity.setCharacteristic(Characteristic.Name, `${this.identity.name} Humidity`);
+            this.binder.bind(humidity, Characteristic.CurrentRelativeHumidity, () => this.state.humidity, {
+                isCurrent: () => this.#isClimateCurrent('observe'),
+                unavailable: this.noResponse,
+            });
         }
-        const humidity = this.resolveService(HapService.HumiditySensor);
-        humidity.setCharacteristic(Characteristic.Name, `${this.identity.name} Humidity`);
-        this.binder.bind(humidity, Characteristic.CurrentRelativeHumidity, () => this.state.humidity);
+    }
+    #isClimateCurrent(source) {
+        return this.state.isOnline !== false && this.isReadingCurrent(source);
     }
     /**
      * Map Nest's three-level scale onto HomeKit's binary alarm.

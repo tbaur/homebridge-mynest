@@ -38,8 +38,13 @@ function build(state: TemperatureSensorState) {
   const handler = new TemperatureSensorAccessory(platform, accessory, device, log)
   const read = (serviceType: unknown, type: unknown): unknown =>
     readValue(accessory, serviceType, type)
+  /** What a HomeKit read gets, which is not always the stored value. */
+  const request = (serviceType: unknown, type: unknown): Promise<unknown> => accessory
+    .getService(serviceType as never)!
+    .getCharacteristic(type as never)
+    .handleGetRequest()
 
-  return { handler, accessory, log, read, device }
+  return { handler, accessory, log, read, request, device, platform }
 }
 
 describe('TemperatureSensorAccessory', () => {
@@ -95,11 +100,35 @@ describe('TemperatureSensorAccessory', () => {
       .toBe(Characteristic.StatusFault.GENERAL_FAULT)
   })
 
-  it('faults the sensor until Nest reports a temperature', () => {
-    const { read } = build({})
+  it('faults the sensor and answers No Response until Nest reports a temperature', async () => {
+    const { read, request } = build({})
 
     expect(read(Service.TemperatureSensor, Characteristic.StatusFault))
       .toBe(Characteristic.StatusFault.GENERAL_FAULT)
+    await expect(request(Service.TemperatureSensor, Characteristic.CurrentTemperature))
+      .rejects.toBe(-70402)
+  })
+
+  it('faults the sensor and answers No Response while its feed is down', async () => {
+    const { request, platform } = build({
+      temperatureC: 18, batteryLevel: 80, isBatteryLow: false, readingSource: 'rest',
+    })
+    jest.mocked(platform.isFeedLive).mockImplementation((feed) => feed !== 'rest')
+
+    await expect(request(Service.TemperatureSensor, Characteristic.CurrentTemperature))
+      .rejects.toBe(-70402)
+    await expect(request(Service.TemperatureSensor, Characteristic.StatusFault))
+      .resolves.toBe(Characteristic.StatusFault.GENERAL_FAULT)
+  })
+
+  it('does not report an empty or a healthy battery that Nest never mentioned', async () => {
+    const { accessory, request } = build({ temperatureC: 18 })
+    const battery = accessory.getService(Service.Battery as never)!
+
+    expect(battery.testCharacteristic(Characteristic.BatteryLevel as never)).toBe(false)
+    await expect(request(Service.Battery, Characteristic.StatusLowBattery)).rejects.toBe(-70402)
+    expect(accessory.getService(Service.TemperatureSensor as never)!
+      .testCharacteristic(Characteristic.StatusLowBattery as never)).toBe(false)
   })
 
   it('publishes a real 0 °C without a fault', () => {

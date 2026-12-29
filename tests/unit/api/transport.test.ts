@@ -15,6 +15,7 @@
 import { CircuitBreaker, CircuitState } from '../../../src/api/circuit-breaker'
 import { NestTransport } from '../../../src/api/transport'
 import {
+  FEED_LOSS_GRACE_MS,
   FORBIDDEN_FATAL_THRESHOLD,
   FRAME_DECODE_WINDOW,
   OBSERVE_IDLE_TIMEOUT_MS,
@@ -29,7 +30,7 @@ import {
 import { AuthenticationError } from '../../../src/errors'
 import type { FetchLike } from '../../../src/api/http'
 import type { BucketMap } from '../../../src/types/nest'
-import type { TraitUpdate } from '../../../src/api/protobuf'
+import { loadSchemas, type TraitUpdate } from '../../../src/api/protobuf'
 import { createFakeHttp2 } from '../../helpers/http2'
 import { createRecordingLogger } from '../../helpers/logger'
 import { createTokenSource } from '../../helpers/sign-in'
@@ -165,8 +166,8 @@ describe('NestTransport', () => {
 
     const opensAfterStart = sessionCalls
 
-    await Promise.all(Array.from({ length: 5 }, () =>
-      transport.updateEcoMode('DEVICE_ABC', true)))
+    await Promise.all(Array.from({ length: 5 }, (_, index) =>
+      transport.updateEcoMode(`DEVICE_ABC${index}`, true)))
 
     // The session from start() is still fresh, so none of the five should have
     // re-opened it — and even if one had, the other four would share it.
@@ -1124,6 +1125,207 @@ describe('NestTransport loop recovery', () => {
     transport.stop()
 
     expect(retryMock.sleep.mock.calls.map(([ms]) => ms as number)).toEqual([5_000, 5_000, 5_000])
+  })
+
+  it('counts Observe readings as current through a short drop, and not after a long one', async () => {
+    const clock = shiftableClock()
+    const { transport, http2 } = createTransport()
+
+    try {
+      await transport.start()
+      expect(transport.status.isObserveDataCurrent).toBe(false)
+
+      const connection = await http2.session()
+      connection.push(buildFrame(heatingThermostatTraits('DEVICE_0001')))
+      expect(transport.status.isObserveDataCurrent).toBe(true)
+
+      connection.failStream('stream reset')
+      await waitUntil(() => http2.origins.length === 2)
+      expect(transport.status.isObserveDataCurrent).toBe(true)
+
+      clock.advance(FEED_LOSS_GRACE_MS + 60_000)
+      expect(transport.status.isObserveDataCurrent).toBe(false)
+
+      const second = await http2.session()
+      second.push(buildFrame(heatingThermostatTraits('DEVICE_0001')))
+      expect(transport.status.isObserveDataCurrent).toBe(true)
+
+      transport.stop()
+      expect(transport.status.isObserveDataCurrent).toBe(false)
+    } finally {
+      transport.stop()
+      clock.restore()
+    }
+  })
+
+  it('counts REST readings as current until Nest has not answered for a long time', async () => {
+    const clock = shiftableClock()
+    const { transport } = createTransport()
+
+    try {
+      await transport.start()
+      expect(transport.status.isRestDataCurrent).toBe(true)
+
+      clock.advance(REST_RESPONSE_STALE_MS)
+      expect(transport.status.isRestDataCurrent).toBe(true)
+
+      clock.advance(FEED_LOSS_GRACE_MS + 1_000)
+      expect(transport.status.isRestDataCurrent).toBe(false)
+    } finally {
+      transport.stop()
+      clock.restore()
+    }
+  })
+
+  describe('two writes to the same thermostat', () => {
+    /** Every Eco value and setpoint a BatchUpdateState body carries. */
+    function readWrite(body: unknown): string {
+      const root = loadSchemas()
+      const message = root.lookupType('nest.rpc.NestMessage').decode(body as Buffer) as unknown as {
+        set: Array<{ object: { key: string }, property: { value: Buffer } }>
+      }
+      return message.set.map((entry) => {
+        if (entry.object.key !== 'eco_mode_state') {
+          return entry.object.key
+        }
+        const type = root.lookupType('nest.trait.hvac.EcoModeStateTrait')
+        return `eco ${String(type.toObject(type.decode(entry.property.value), { enums: String }).ecoEnabled)}`
+      }).join(' + ')
+    }
+
+    /** A fetch whose first write fails, or hangs until it is aborted. */
+    function writeFetch(first: 'fails' | 'hangs') {
+      const { fetch: base } = routedFetch({})
+      const attempts: string[] = []
+      const accepted: string[] = []
+      const fetch = (async (url: unknown, init: RequestInit = {}) => {
+        if (!String(url).includes('BatchUpdateState')) {
+          return base(String(url), init)
+        }
+        const write = readWrite(init.body)
+        attempts.push(write)
+        if (attempts.length > 1) {
+          accepted.push(write)
+          return new Response(new Uint8Array(), { status: 200 })
+        }
+        if (first === 'fails') {
+          throw new TypeError('fetch failed')
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => {
+            const error = new Error('aborted')
+            error.name = 'AbortError'
+            reject(error)
+          })
+        })
+      }) as unknown as FetchLike
+      return { fetch, attempts, accepted }
+    }
+
+    it('drops the retry of an older Eco write, so it cannot undo the newer one', async () => {
+      let endBackoff = (): void => undefined
+      const { fetch, attempts, accepted } = writeFetch('fails')
+      const { transport } = createTransport({ fetchImpl: fetch })
+      await transport.start()
+      retryMock.sleep.mockImplementation((_ms: number, signal?: AbortSignal) => new Promise<void>((resolve) => {
+        endBackoff = resolve
+        signal?.addEventListener('abort', () => resolve())
+      }))
+
+      const older = transport.updateEcoMode('DEVICE_0001', true)
+      const olderOutcome = older.then(() => 'sent', (error: unknown) => String(error))
+      await waitUntil(() => attempts.length === 1)
+      await waitUntil(() => false, 5)
+      await transport.updateEcoMode('DEVICE_0001', false)
+      endBackoff()
+
+      expect(await olderOutcome).toMatch(/replaced by a newer change/)
+      expect(accepted).toEqual(['eco OFF'])
+      transport.stop()
+    })
+
+    it('does not hold a newer Eco write behind an older one that hangs', async () => {
+      const { fetch, attempts, accepted } = writeFetch('hangs')
+      const { transport } = createTransport({ fetchImpl: fetch })
+      await transport.start()
+
+      const older = transport.updateEcoMode('DEVICE_0001', true)
+      const olderOutcome = older.then(() => 'sent', (error: unknown) => String(error))
+      await waitUntil(() => attempts.length === 1)
+      await transport.updateEcoMode('DEVICE_0001', false)
+
+      expect(accepted).toEqual(['eco OFF'])
+      expect(await olderOutcome).toMatch(/replaced by a newer change/)
+      transport.stop()
+    })
+
+    it('drops an older Eco write when a temperature change also clears Eco', async () => {
+      const { fetch, attempts, accepted } = writeFetch('hangs')
+      const { transport } = createTransport({ fetchImpl: fetch })
+      await transport.start()
+
+      const older = transport.updateEcoMode('DEVICE_0001', true)
+      const olderOutcome = older.then(() => 'sent', (error: unknown) => String(error))
+      await waitUntil(() => attempts.length === 1)
+      await transport.updateThermostatSettings({
+        resourceId: 'DEVICE_0001',
+        mode: 'heat',
+        targetTemperatureHeatC: 22,
+        targetTemperatureCoolC: 27,
+        standbyMode: 'heat',
+        clearEco: true,
+      })
+      transport.stop()
+
+      expect(accepted).toEqual(['eco OFF + target_temperature_settings'])
+      expect(await olderOutcome).toMatch(/replaced by a newer change/)
+    })
+
+    it('leaves writes to another thermostat, to another setting, or of the same value alone', async () => {
+      const { fetch: base } = routedFetch({})
+      let release = (): void => undefined
+      const gate = new Promise<void>((resolve) => { release = resolve })
+      const fetch = (async (url: unknown, init: RequestInit = {}) => {
+        if (!String(url).includes('BatchUpdateState')) {
+          return base(String(url), init)
+        }
+        await gate
+        if (init.signal?.aborted) {
+          throw new Error('aborted')
+        }
+        return new Response(new Uint8Array(), { status: 200 })
+      }) as unknown as FetchLike
+      const { transport } = createTransport({ fetchImpl: fetch })
+      await transport.start()
+
+      const writes = [
+        transport.updateEcoMode('DEVICE_0001', true),
+        transport.updateEcoMode('DEVICE_0002', true),
+        transport.updateThermostatSettings({
+          resourceId: 'DEVICE_0001',
+          mode: 'heat',
+          targetTemperatureHeatC: 22,
+          targetTemperatureCoolC: 27,
+          standbyMode: 'heat',
+          clearEco: false,
+        }),
+        // A scene that turns Eco off and sets a temperature says "Eco off" twice.
+        transport.updateEcoMode('DEVICE_0003', false),
+        transport.updateThermostatSettings({
+          resourceId: 'DEVICE_0003',
+          mode: 'heat',
+          targetTemperatureHeatC: 22,
+          targetTemperatureCoolC: 27,
+          standbyMode: 'heat',
+          clearEco: true,
+        }),
+      ]
+      await waitUntil(() => false, 5)
+      release()
+
+      await expect(Promise.all(writes)).resolves.toHaveLength(5)
+      transport.stop()
+    })
   })
 
   it.each([

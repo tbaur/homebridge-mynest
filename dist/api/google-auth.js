@@ -29,6 +29,11 @@ const settings_1 = require("../settings");
 const sanitizers_1 = require("../utils/sanitizers");
 const http_1 = require("./http");
 /**
+ * OAuth error codes that mean the server is failing or busy, from RFC 6749
+ * section 4.1.2.1. Every other code refuses the request itself.
+ */
+const TEMPORARY_OAUTH_ERRORS = new Set(['server_error', 'temporarily_unavailable']);
+/**
  * Parse a `Cookie` header into an ordered name → value map.
  *
  * Order is kept so a merged header reads the same as the browser's did.
@@ -113,6 +118,8 @@ class GoogleAuth {
      *
      * @throws {AuthenticationError} When Google rejects the cookies or Nest
      *   rejects the Google token. Signing in again would be refused too.
+     * @throws {ApiParseError} When an answer carries neither a token nor a
+     *   refusal. Signing in again can work.
      */
     async mintToken(signal) {
         const googleToken = await this.#issueGoogleToken(signal);
@@ -145,11 +152,16 @@ class GoogleAuth {
             throw (0, errors_1.createApiError)(response.status, `${(0, sanitizers_1.sanitizeUrl)(url)} returned HTTP ${response.status}`);
         }
         const body = parseJson(url, response);
-        if (typeof body.access_token !== 'string' || body.access_token.length === 0) {
+        if (typeof body?.access_token !== 'string' || body.access_token.length === 0) {
             // Google answers a signed-out or expired cookie with HTTP 200 and an
-            // `error` field such as "USER_LOGGED_OUT".
-            const reason = typeof body.error === 'string' ? ` (${(0, sanitizers_1.sanitizeString)(body.error)})` : '';
-            throw new errors_1.AuthenticationError(`Google rejected the sign-in${reason}. Copy a new Issue Token URL and Cookies as described in docs/AUTH.md.`, { status: 401 });
+            // `error` field such as "USER_LOGGED_OUT". A failing server and an answer
+            // with no error at all say nothing about the cookies, so stopping for
+            // good would leave the plugin dead after Google recovers.
+            const reason = typeof body?.error === 'string' && body.error !== '' ? body.error : undefined;
+            if (reason === undefined || TEMPORARY_OAUTH_ERRORS.has(reason)) {
+                throw new errors_1.ApiParseError(`${(0, sanitizers_1.sanitizeUrl)(url)} returned no Google token (${reason ?? 'no reason given'})`);
+            }
+            throw new errors_1.AuthenticationError(`Google rejected the sign-in (${(0, sanitizers_1.sanitizeString)(reason)}). Copy a new Issue Token URL and Cookies as described in docs/AUTH.md.`, { status: 401 });
         }
         // Only a successful answer's cookie updates are kept, so a failed sign-in
         // cannot replace the configured cookies on disk.

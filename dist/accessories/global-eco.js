@@ -98,8 +98,8 @@ class GlobalEcoAccessory {
     /**
      * Push the switch after `onSet` returns.
      *
-     * HAP writes the requested On value after the setter resolves, so a refresh
-     * inside the setter is overwritten.
+     * HAP records the error status after the setter throws, so a refresh inside
+     * the setter could not clear it.
      */
     #refreshSwitch = () => {
         this.#binder.refresh();
@@ -112,33 +112,39 @@ class GlobalEcoAccessory {
         this.#accessory
             .setPrimaryService?.(service);
         this.#binder.bind(service, Characteristic.On, () => this.#state.shown, {
+            // The position from before a restart, and one Nest never confirmed, are
+            // not readings. `shown` keeps them only as a value to start from.
+            isCurrent: () => this.#platform.isFeedLive('observe')
+                && (this.#state.pending !== null || this.#state.nestAllEco !== undefined),
+            unavailable: () => {
+                const { HAPStatus, HapStatusError } = this.#platform.api.hap;
+                throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+            },
             write: async (value) => {
                 await this.#setEco(value === true || value === 1);
             },
         });
     }
     async #setEco(ecoOn) {
+        const { HAPStatus, HapStatusError } = this.#platform.api.hap;
         const startedAtMs = Date.now();
         let sent;
         try {
             sent = await this.#platform.applyGlobalEcoWrite(ecoOn);
         }
         catch (error) {
-            // Same distinction the thermostat draws: a refusal resolves, but a write
-            // that reached Nest and failed is reported so the user is not left
-            // watching a switch flip back with no stated reason. The deferred refresh
-            // clears HAP's error status a tick later, so it cannot stick.
+            // Same distinction the thermostat draws between a write that failed and
+            // one the settings refuse. Both throw, because HAP stores the value of a
+            // setter that resolves and sends it to every other phone. The deferred
+            // refresh clears HAP's error status a tick later, so it cannot stick.
             this.#log.warn(`${settings_1.GLOBAL_ECO_DISPLAY_NAME}: Eco update failed: ${(0, sanitizers_1.sanitizeError)(error)}`);
             setImmediate(this.#refreshSwitch);
-            const { HAPStatus, HapStatusError } = this.#platform.api.hap;
             throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
         }
         if (!sent) {
-            if (!this.#platform.resolvedConfig.allowThermostatControl) {
-                this.#log.warn(`${settings_1.GLOBAL_ECO_DISPLAY_NAME}: thermostat control is off, change ignored`);
-            }
+            this.#log.warn(`${settings_1.GLOBAL_ECO_DISPLAY_NAME}: thermostat control is off, change ignored`);
             setImmediate(this.#refreshSwitch);
-            return;
+            throw new HapStatusError(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE);
         }
         this.#log.info(`${settings_1.GLOBAL_ECO_DISPLAY_NAME}: Eco ${ecoOn ? 'on' : 'off'} for all thermostats`);
         // Optimistic until Nest's aggregate matches. No refresh here: HAP is about

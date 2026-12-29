@@ -74,6 +74,9 @@ class CharacteristicBinder {
         }
         characteristic.onGet(() => {
             try {
+                if (options.isCurrent?.() === false) {
+                    options.unavailable?.();
+                }
                 const value = read();
                 if (value === null || value === undefined) {
                     if (options.unavailable) {
@@ -108,7 +111,7 @@ class CharacteristicBinder {
                 await options.write(value);
             });
         }
-        this.#bindings.push({ characteristic, service, read, name });
+        this.#bindings.push({ characteristic, service, read, name, isCurrent: options.isCurrent });
         return characteristic;
     }
     /**
@@ -126,7 +129,8 @@ class CharacteristicBinder {
      * Readers returning `null`/`undefined` are skipped rather than written as a
      * default. A Nest device that has not reported a trait yet must keep its last
      * known value in HomeKit; substituting `0` would show a thermostat reading
-     * 0 °C or a smoke alarm reporting all-clear on no evidence.
+     * 0 °C or a smoke alarm reporting all-clear on no evidence. A value that is
+     * not current is skipped too, because a push would present it as news.
      *
      * A throwing reader is logged and skipped so one bad mapping cannot stop the
      * rest of the accessory from updating.
@@ -135,6 +139,9 @@ class CharacteristicBinder {
         for (const binding of this.#bindings) {
             let value;
             try {
+                if (binding.isCurrent?.() === false) {
+                    continue;
+                }
                 value = binding.read();
             }
             catch (error) {

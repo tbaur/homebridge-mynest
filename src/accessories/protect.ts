@@ -29,7 +29,7 @@
 
 import type { CharacteristicValue, PlatformAccessory, Service } from 'homebridge'
 import { PROTECT_OCCUPANCY_HOLD_OFF_SEC } from '../settings'
-import type { AlarmLevel, NestDevice, ProtectState } from '../types/device'
+import type { AlarmLevel, NestDevice, ProtectState, ReadingSource } from '../types/device'
 import { describeOccupancySource } from '../state/protect-state'
 import type { Logger } from '../utils/logger'
 import type { MyNestPlatform } from '../platform'
@@ -191,7 +191,10 @@ export class ProtectAccessory extends NestAccessory<ProtectState> {
    * not reported it offline, and the REST feed is fresh.
    */
   #isAlarmReadingLive(): boolean {
-    return this.state.isOnline !== false && this.state.isAlarmFeedStale !== true && !this.isUnreported
+    return this.state.isOnline !== false
+      && this.state.occupancySource === 'auto_away'
+      && this.state.isAlarmFeedStale !== true
+      && !this.isUnreported
   }
 
   /**
@@ -209,13 +212,19 @@ export class ProtectAccessory extends NestAccessory<ProtectState> {
    *
    * The setting, a real Nest verdict, and a last verdict held through a REST
    * outage all have to agree. A disabled setting leaves the service off even
-   * when Nest still has `auto_away`.
+   * when Nest still has `auto_away`. A sensor from before a restart stays while
+   * REST has not listed the house, because that is no verdict either way.
    */
   #isOccupancyPublished(): boolean {
-    return this.config.exposeProtectOccupancy
-      && this.state.isOccupied !== undefined
-      && (this.state.occupancySource === 'auto_away'
-        || this.state.occupancySource === 'unavailable_rest_stale')
+    const { isOccupied, occupancySource } = this.state
+    if (!this.config.exposeProtectOccupancy) {
+      return false
+    }
+    if (isOccupied === undefined) {
+      return occupancySource === 'unavailable_rest_stale'
+        && this.accessory.getService(this.platform.Service.OccupancySensor) !== undefined
+    }
+    return occupancySource === 'auto_away' || occupancySource === 'unavailable_rest_stale'
   }
 
   /**
@@ -285,32 +294,44 @@ export class ProtectAccessory extends NestAccessory<ProtectState> {
    * one: HomeKit defines the two separately, and adding the characteristic
    * where it does not belong makes HAP log a warning for every Protect in the
    * house at every startup.
+   *
+   * A missing reading adds no service and removes none. REST answers before
+   * Observe at every startup, so a Protect has no humidity at first, and
+   * removing the sensor then would drop its room and automations.
    */
   #bindTemperature(): void {
     const { Characteristic, Service: HapService } = this.platform
 
-    if (!this.config.exposeProtectTemperature) {
+    if (this.config.exposeProtectTemperature === false) {
       this.removeService(HapService.TemperatureSensor)
       this.removeService(HapService.HumiditySensor)
       return
     }
+    if (this.config.exposeProtectTemperature === undefined) {
+      return
+    }
 
-    if (this.state.temperatureC === undefined) {
-      this.removeService(HapService.TemperatureSensor)
-    } else {
+    if (this.state.temperatureC !== undefined) {
       const service = this.resolveService(HapService.TemperatureSensor)
       service.setCharacteristic(Characteristic.Name, `${this.identity.name} Temperature`)
-      this.binder.bind(service, Characteristic.CurrentTemperature, () => this.state.temperatureC)
+      this.binder.bind(service, Characteristic.CurrentTemperature, () => this.state.temperatureC, {
+        isCurrent: () => this.#isClimateCurrent(this.state.temperatureSource),
+        unavailable: this.noResponse,
+      })
     }
 
-    if (this.state.humidity === undefined) {
-      this.removeService(HapService.HumiditySensor)
-      return
+    if (this.state.humidity !== undefined) {
+      const humidity = this.resolveService(HapService.HumiditySensor)
+      humidity.setCharacteristic(Characteristic.Name, `${this.identity.name} Humidity`)
+      this.binder.bind(humidity, Characteristic.CurrentRelativeHumidity, () => this.state.humidity, {
+        isCurrent: () => this.#isClimateCurrent('observe'),
+        unavailable: this.noResponse,
+      })
     }
+  }
 
-    const humidity = this.resolveService(HapService.HumiditySensor)
-    humidity.setCharacteristic(Characteristic.Name, `${this.identity.name} Humidity`)
-    this.binder.bind(humidity, Characteristic.CurrentRelativeHumidity, () => this.state.humidity)
+  #isClimateCurrent(source: ReadingSource | undefined): boolean {
+    return this.state.isOnline !== false && this.isReadingCurrent(source)
   }
 
   /**

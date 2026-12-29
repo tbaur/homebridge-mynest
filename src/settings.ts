@@ -145,9 +145,10 @@ export const APP_LAUNCH_TIMEOUT_MS = 120_000
 export const BATCH_UPDATE_TIMEOUT_MS = 30_000
 
 /**
- * How long a sent thermostat write is the base for the next one when Nest has
- * not echoed it back. After this, Nest's own state wins again, so a write Nest
- * quietly altered or dropped cannot steer later writes for long.
+ * How long a sent thermostat or Eco write is shown, and is the base for the
+ * next one, when Nest has not echoed it back. After this, Nest's own state wins
+ * again, so a write Nest quietly altered or dropped cannot steer later writes
+ * or stay on the tile for long.
  */
 export const THERMOSTAT_WRITE_ECHO_MAX_MS = 60_000
 
@@ -240,6 +241,15 @@ export const OBSERVE_CONNECT_TIMEOUT_MS = 30_000
  * the failure mode that leaves HomeKit showing stale temperatures indefinitely.
  */
 export const OBSERVE_IDLE_TIMEOUT_MS = 10 * 60_000
+
+/**
+ * How long readings stay in HomeKit after the feed that carries them is lost.
+ *
+ * After this a read answers "No Response", because the last value may be hours
+ * old. Long enough to cover the half-hourly stream recycle, a session renewal,
+ * and a router that restarts, so none of those flash "No Response".
+ */
+export const FEED_LOSS_GRACE_MS = 5 * 60_000
 
 /** Delay before the first reconnect attempt after a transport drops. */
 export const RECONNECT_BASE_MS = 5_000

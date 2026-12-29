@@ -8,7 +8,7 @@
  * @fileoverview Structured error hierarchy for predictable error handling.
  */
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.CircuitBreakerError = exports.ObserveStreamError = exports.ApiParseError = exports.ApiResponseError = exports.RateLimitError = exports.TimeoutError = exports.NetworkError = exports.SessionShapeError = exports.ForbiddenError = exports.AuthenticationError = exports.ConfigurationError = exports.NestError = void 0;
+exports.WriteReplacedError = exports.CircuitBreakerError = exports.ObserveStreamError = exports.ApiParseError = exports.ApiResponseError = exports.RateLimitError = exports.TimeoutError = exports.NetworkError = exports.SessionShapeError = exports.ForbiddenError = exports.AuthenticationError = exports.ConfigurationError = exports.NestError = void 0;
 exports.isSessionTokenRejection = isSessionTokenRejection;
 exports.isFatalTransportError = isFatalTransportError;
 exports.isCircuitBreakerFailure = isCircuitBreakerFailure;
@@ -195,6 +195,19 @@ class CircuitBreakerError extends NestError {
     }
 }
 exports.CircuitBreakerError = CircuitBreakerError;
+/**
+ * A thermostat write was dropped because a newer one took its place.
+ *
+ * Not retryable: sending it now would undo the newer change.
+ */
+class WriteReplacedError extends NestError {
+    code = 'WRITE_REPLACED';
+    isRetryable = false;
+    constructor() {
+        super('replaced by a newer change');
+    }
+}
+exports.WriteReplacedError = WriteReplacedError;
 /**
  * Whether a failure cannot clear without user action or a plugin update.
  *

@@ -68,6 +68,16 @@ describe('sanitizeString', () => {
     expect(result).toBe('SID=***; HSID=***; NID=***')
   })
 
+  it('redacts the account id in every form an error body can carry it', () => {
+    for (const key of ['userid', 'user_id', 'userId']) {
+      expect(sanitizeString(`{"${key}":"5551234","cmd":"REINIT_STATE"}`))
+        .toBe('{"userid":"***","cmd":"REINIT_STATE"}')
+      expect(sanitizeString(`{"${key}":5551234,"cmd":"REINIT_STATE"}`))
+        .toBe('{"userid":"***","cmd":"REINIT_STATE"}')
+      expect(sanitizeString(`${key}=5551234`)).toBe('userid=***')
+    }
+  })
+
   it('redacts bare Google OAuth tokens and Nest tokens', () => {
     expect(sanitizeString(`got ya29.${TOKEN} back`)).toBe('got ya29.*** back')
     expect(sanitizeString(`got g.0.${TOKEN} back`)).toBe('got g.0.*** back')
@@ -132,10 +142,11 @@ describe('sanitizeLogParameter', () => {
   it('redacts inside an object rather than passing it through', () => {
     // Handing an object to the logger intact means its values never meet a
     // redaction pattern, and an access_token field prints in full.
-    const result = sanitizeLogParameter({ access_token: TOKEN, userid: '123' })
+    const result = sanitizeLogParameter({ access_token: TOKEN, userid: '123', cmd: 'REINIT_STATE' })
 
     expect(String(result)).not.toContain(TOKEN)
-    expect(String(result)).toContain('123')
+    expect(String(result)).not.toContain('123')
+    expect(String(result)).toContain('REINIT_STATE')
   })
 
   it('passes primitives through unchanged', () => {

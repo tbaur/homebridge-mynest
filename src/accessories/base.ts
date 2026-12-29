@@ -15,7 +15,7 @@
 
 import type { CharacteristicValue, PlatformAccessory, Service } from 'homebridge'
 import { MANUFACTURER } from '../settings'
-import type { DeviceIdentity, DeviceKind, NestDevice } from '../types/device'
+import type { DeviceIdentity, DeviceKind, NestDevice, ReadingSource } from '../types/device'
 import type { ResolvedConfig } from '../types/config'
 import type { Logger } from '../utils/logger'
 import { CharacteristicBinder } from '../utils/bound-characteristics'
@@ -56,7 +56,8 @@ export abstract class NestAccessory<TState> {
   /**
    * True after Nest dropped this device from its inventory while HomeKit
    * still shows it (removal is waiting on its own guards). Readings are then
-   * last-known only, so subclasses mark them inactive or faulted.
+   * last-known only, so subclasses mark them inactive or faulted, or answer
+   * "No Response".
    */
   protected isUnreported = false
 
@@ -101,6 +102,28 @@ export abstract class NestAccessory<TState> {
     this.isUnreported = true
     this.log.warn(`${this.identity.name}: no longer reported by Nest, marked inactive`)
     this.binder.refresh()
+  }
+
+  /** Release timers. Called when the platform stops or drops this accessory. */
+  dispose(): void {
+    // Optional for subclasses.
+  }
+
+  /**
+   * Answer a HomeKit read with "No Response".
+   *
+   * A thrown `HapStatusError` is the only answer that does not pass for a
+   * reading. In the accessory list HAP replaces it with the characteristic
+   * default, never with null, so room tiles stay.
+   */
+  protected readonly noResponse = (): never => {
+    const { HAPStatus, HapStatusError } = this.platform.api.hap
+    throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+  }
+
+  /** Whether Nest still reports this device and the feed behind a reading is up. */
+  protected isReadingCurrent(source: ReadingSource = 'observe'): boolean {
+    return !this.isUnreported && this.platform.isFeedLive(source)
   }
 
   /**
@@ -148,12 +171,10 @@ export abstract class NestAccessory<TState> {
   /**
    * Bind or remove optional services when Nest state becomes available later.
    *
-   * Default is a no-op. Protect occupancy and thermostat humidity use this so
-   * a device that starts Observe-only can grow services once REST catches up.
+   * Protect occupancy, thermostat humidity and a sensor's battery use this so a
+   * device that starts on one transport can grow once the other catches up.
    */
-  protected onServicesMayChange(): void {
-    // Optional for subclasses.
-  }
+  protected abstract onServicesMayChange(): void
 
   /** Bind characteristics. Called once, from the concrete accessory. */
   protected abstract bindCharacteristics(): void

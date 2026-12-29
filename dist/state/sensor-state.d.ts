@@ -6,7 +6,7 @@
  *
  * @fileoverview Building Nest Temperature Sensor state.
  */
-import type { TemperatureSensorState } from '../types/device';
+import type { FeedCurrency, TemperatureSensorState } from '../types/device';
 import type { KryptoniteBucket } from '../types/nest';
 import type { ObserveState } from './observe-state';
 /**
@@ -34,4 +34,6 @@ export declare function readTemperatureSensorState(options: {
     state: ObserveState;
     resourceId: string;
     kryptonite: KryptoniteBucket | undefined;
+    /** Defaults to both feeds being current. */
+    isFeedCurrent?: FeedCurrency;
 }): TemperatureSensorState;

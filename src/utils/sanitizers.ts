@@ -71,6 +71,10 @@ const SECRET_KEYS: readonly SecretKey[] = [
 
   // Nest's own name for the refresh material on some session shapes.
   { canonical: 'refresh_token', aliases: ['refresh_token', 'refreshToken'] },
+
+  // Not a credential, but it identifies the account. The session response and
+  // the error bodies quoted in log lines can carry it.
+  { canonical: 'userid', aliases: ['userid', 'user_id', 'userId'] },
 ]
 
 /**
@@ -98,7 +102,7 @@ function rulesForSecret({ canonical, aliases }: SecretKey): Array<{ pattern: Reg
   const group = aliases.map(escapeForPattern).join('|')
 
   return [
-    { pattern: new RegExp(`"(?:${group})"\\s*:\\s*"[^"]*"`, 'gi'), replacement: `"${canonical}":"***"` },
+    { pattern: new RegExp(`"(?:${group})"\\s*:\\s*(?:"[^"]*"|[^\\s",{}[\\]]+)`, 'gi'), replacement: `"${canonical}":"***"` },
     { pattern: new RegExp(`\\b(?:${group})\\s*[=:]\\s*"?[^;&\\s"']*`, 'gi'), replacement: `${canonical}=***` },
   ]
 }

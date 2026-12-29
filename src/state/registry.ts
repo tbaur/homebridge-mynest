@@ -19,6 +19,7 @@ import type {
   DeviceInventory,
   DeviceKind,
   DeviceSources,
+  FeedCurrency,
   NestDevice,
 } from '../types/device'
 import type {
@@ -67,6 +68,11 @@ export interface BuildInventoryOptions {
    * values. Defaults to true.
    */
   restAlarmFeedAvailable?: boolean
+  /**
+   * Which feeds' other readings are current. A device both feeds report is then
+   * read from the current one. Defaults to both.
+   */
+  isFeedCurrent?: FeedCurrency
 }
 
 /**
@@ -81,11 +87,12 @@ export function buildInventory(options: BuildInventoryOptions): DeviceInventory 
     buckets,
     ignoredDeviceIds,
     restAlarmFeedAvailable = true,
+    isFeedCurrent = { observe: true, rest: true },
   } = options
 
   const kinds = collectDeviceKinds(observe, buckets)
   const roomNames = mergeRoomNames(collectObserveRoomNames(observe), readRestRoomNames(buckets))
-  const comfortTemperatures = readComfortTemperatures(observe, buckets, kinds)
+  const comfortTemperatures = readComfortTemperatures(observe, buckets, kinds, isFeedCurrent)
 
   const thermostats = new Map<string, Extract<NestDevice, { identity: { kind: 'thermostat' } }>>()
   const protects = new Map<string, Extract<NestDevice, { identity: { kind: 'protect' } }>>()
@@ -98,6 +105,7 @@ export function buildInventory(options: BuildInventoryOptions): DeviceInventory 
       deviceId,
       roomNames,
       restAlarmFeedAvailable,
+      isFeedCurrent,
     }
     let device: NestDevice
 
@@ -146,6 +154,7 @@ interface BuildContext {
   deviceId: string
   roomNames: RoomNames
   restAlarmFeedAvailable: boolean
+  isFeedCurrent: FeedCurrency
 }
 
 /**
@@ -215,6 +224,7 @@ function readComfortTemperatures(
   observe: ObserveState,
   buckets: BucketMap,
   kinds: ReadonlyMap<string, DeviceKind>,
+  isFeedCurrent: FeedCurrency,
 ): Map<string, number> {
   const temperatures = new Map<string, number>()
 
@@ -239,6 +249,7 @@ function readComfortTemperatures(
       // whole feature exists to remove.
       kryptonite: buckets.kryptonite?.[toDeviceId(sensorResourceId)] as
         KryptoniteBucket | undefined,
+      isFeedCurrent,
     })
     if (sensor.temperatureC !== undefined) {
       temperatures.set(deviceId, sensor.temperatureC)
@@ -321,10 +332,14 @@ function buildThermostat(
   context: BuildContext,
   comfortTemperatureC: number | undefined,
 ): Extract<NestDevice, { identity: { kind: 'thermostat' } }> {
-  const { observe, buckets, deviceId } = context
+  const { observe, buckets, deviceId, isFeedCurrent } = context
   const resourceId = toResourceId(deviceId)
 
-  const fromObserve = observe.resource(resourceId)
+  // Whole, not field by field: an old mode beside a current setpoint would be a
+  // state the thermostat was never in.
+  const isRestPreferred = !isFeedCurrent.observe && isFeedCurrent.rest
+    && buckets.shared?.[deviceId] !== undefined
+  const fromObserve = observe.resource(resourceId) && !isRestPreferred
     ? readThermostatFromObserve(observe, resourceId, { comfortTemperatureC })
     : undefined
 
@@ -335,12 +350,15 @@ function buildThermostat(
 
   return {
     identity: buildIdentity(context, 'thermostat') as DeviceIdentity & { kind: 'thermostat' },
-    state: mergeThermostatState(fromObserve, fromRest),
+    state: {
+      ...mergeThermostatState(fromObserve, fromRest),
+      readingSource: fromObserve ? 'observe' : 'rest',
+    },
   }
 }
 
 function buildProtect(context: BuildContext): Extract<NestDevice, { identity: { kind: 'protect' } }> {
-  const { observe, buckets, deviceId, restAlarmFeedAvailable } = context
+  const { observe, buckets, deviceId, restAlarmFeedAvailable, isFeedCurrent } = context
 
   return {
     identity: buildIdentity(context, 'protect') as DeviceIdentity & { kind: 'protect' },
@@ -349,6 +367,7 @@ function buildProtect(context: BuildContext): Extract<NestDevice, { identity: { 
       resourceId: toResourceId(deviceId),
       topaz: buckets.topaz?.[deviceId] as TopazBucket | undefined,
       restAlarmFeedAvailable,
+      isFeedCurrent,
     }),
   }
 }
@@ -356,7 +375,7 @@ function buildProtect(context: BuildContext): Extract<NestDevice, { identity: { 
 function buildTemperatureSensor(
   context: BuildContext,
 ): Extract<NestDevice, { identity: { kind: 'temperature_sensor' } }> {
-  const { observe, buckets, deviceId } = context
+  const { observe, buckets, deviceId, isFeedCurrent } = context
 
   return {
     identity: buildIdentity(context, 'temperature_sensor') as DeviceIdentity & {
@@ -366,6 +385,7 @@ function buildTemperatureSensor(
       state: observe,
       resourceId: toResourceId(deviceId),
       kryptonite: buckets.kryptonite?.[deviceId] as KryptoniteBucket | undefined,
+      isFeedCurrent,
     }),
   }
 }

@@ -13,7 +13,7 @@
  */
 import type { API, Characteristic, DynamicPlatformPlugin, Logging, PlatformAccessory, PlatformConfig, Service } from 'homebridge';
 import type { ResolvedConfig } from './types/config';
-import { type HvacMode, type ThermostatState } from './types/device';
+import { type HvacMode, type ReadingSource, type ThermostatState } from './types/device';
 import { type ThermostatSetpointWrite } from './api/thermostat-write';
 export declare class MyNestPlatform implements DynamicPlatformPlugin {
     #private;
@@ -24,6 +24,8 @@ export declare class MyNestPlatform implements DynamicPlatformPlugin {
     get resolvedConfig(): ResolvedConfig;
     /** Homebridge replays cached accessories here before `didFinishLaunching`. */
     configureAccessory(accessory: PlatformAccessory): void;
+    /** Whether readings that came from a feed still describe the house. */
+    isFeedLive(source: ReadingSource): boolean;
     /**
      * Apply a HomeKit-originated thermostat change via Nest BatchUpdateState.
      *
@@ -49,8 +51,9 @@ export declare class MyNestPlatform implements DynamicPlatformPlugin {
      * Set Eco on every published Nest thermostat.
      *
      * @returns `true` only when every targeted thermostat accepted the write.
-     *   `false` when control is off or there are no thermostats. Any failed
-     *   write throws, including when some thermostats already accepted it.
+     *   `false` when control is off. Any failed write throws, including when some
+     *   thermostats already accepted it, and so does having no complete list of
+     *   thermostats to write to.
      */
     applyGlobalEcoWrite(ecoOn: boolean): Promise<boolean>;
 }

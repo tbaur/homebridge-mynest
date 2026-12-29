@@ -16,6 +16,7 @@
 import {
   APP_LAUNCH_BUCKET_TYPES,
   BATCH_UPDATE_MAX_ATTEMPTS,
+  FEED_LOSS_GRACE_MS,
   FORBIDDEN_FATAL_THRESHOLD,
   FORBIDDEN_REPROBE_MS,
   FRAME_DECODE_FAILURE_RATIO,
@@ -28,6 +29,7 @@ import {
   RECONNECT_BASE_MS,
   REDISCOVERY_INTERVAL_MS,
   REST_PROOF_OF_LIFE_MS,
+  REST_RESPONSE_STALE_MS,
   SESSION_EXPIRY_MARGIN_MS,
   SESSION_REJECT_GRACE_MS,
   STATUS_HEARTBEAT_MS,
@@ -42,6 +44,7 @@ import {
   NetworkError,
   RateLimitError,
   TimeoutError,
+  WriteReplacedError,
   isCircuitBreakerFailure,
   isFatalTransportError,
 } from '../errors'
@@ -65,6 +68,7 @@ import {
   type CircuitBreakerStatus,
 } from './circuit-breaker'
 import { AlarmFeedClock, type RestRefresh } from './alarm-feed'
+import { ObserveFeedClock } from './observe-feed'
 import type { Logger } from '../utils/logger'
 import { OBSERVE_DEVICE_PREFIX } from '../state/classify'
 import { computeBackoffMs, sleep, withRetry } from '../utils/retry'
@@ -168,6 +172,17 @@ export interface TransportStatus {
    */
   readonly isRestAlarmFeedAvailable: boolean
   /**
+   * Whether readings that came from Observe may be shown as current. Decided by
+   * {@link ObserveFeedClock}.
+   */
+  readonly isObserveDataCurrent: boolean
+  /**
+   * Whether readings other than Protect alarms that came from REST may be shown
+   * as current. Looser than {@link isRestAlarmFeedAvailable}: an alarm that may
+   * be stale is marked at once, a temperature is not worth a flapping tile.
+   */
+  readonly isRestDataCurrent: boolean
+  /**
    * True while most recent Observe frames fail to decode.
    *
    * Surfaced so health can go degraded: the stream still reports `connected`
@@ -179,6 +194,13 @@ export interface TransportStatus {
     readonly rest: CircuitBreakerStatus
     readonly observe: CircuitBreakerStatus
   }
+}
+
+/** A thermostat write that has not finished. */
+interface ActiveWrite {
+  /** What it sets, as setting → value. */
+  readonly sets: ReadonlyMap<string, string>
+  readonly replaced: AbortController
 }
 
 /** Owns the Nest session and both read loops. */
@@ -237,6 +259,9 @@ export class NestTransport {
   /** True once the subscribe loop has started, so its exit can be told apart from startup. */
   #hasRestLoopStarted = false
   readonly #alarmFeed = new AlarmFeedClock()
+  readonly #observeFeed = new ObserveFeedClock()
+  /** Writes in progress, so a newer one can end those it contradicts. */
+  readonly #activeWrites = new Set<ActiveWrite>()
   #wasRestAlarmFeedAvailable = false
   /** True after this process has logged that the alarm feed went unavailable. */
   #announcedAlarmFeedDown = false
@@ -296,6 +321,8 @@ export class NestTransport {
       lastObserveFrameAgeSec,
       lastRestSuccessAgeSec,
       isRestAlarmFeedAvailable: this.#computeRestAlarmFeedAvailable(),
+      isObserveDataCurrent: !this.#isStopped && this.#observeFeed.isCurrent(Date.now()),
+      isRestDataCurrent: this.#isRestDataCurrent(),
       isDecodeDegraded: this.#isDecodeDegraded,
       circuitBreaker: {
         rest: this.#restBreaker.getStatus(),
@@ -312,6 +339,13 @@ export class NestTransport {
       hasLoopExited: this.#hasRestLoopStarted && !this.#restLoopRunning,
       isBreakerClosed: this.#restBreaker.state === CircuitState.CLOSED,
     })
+  }
+
+  #isRestDataCurrent(): boolean {
+    const { lastAnsweredAt } = this.#alarmFeed
+    return !this.#isStopped
+      && lastAnsweredAt !== null
+      && Date.now() - lastAnsweredAt <= REST_RESPONSE_STALE_MS + FEED_LOSS_GRACE_MS
   }
 
   /** Record a REST read that refreshes Protect alarm state. */
@@ -430,29 +464,79 @@ export class NestTransport {
    * Observe-only thermostats have no REST `/v5/put` path; this is the write
    * Nest's own web app uses. Callers should already have gated on
    * `allowThermostatControl`.
+   *
+   * @throws {WriteReplacedError} When a newer write for the same thermostat
+   *   took this one's place.
    */
   async updateThermostatSettings(write: ThermostatSetpointWrite): Promise<void> {
-    await this.#postBatchUpdate(
+    const { resourceId, mode, targetTemperatureHeatC: heat, targetTemperatureCoolC: cool } = write
+    const sets = new Map([[`${resourceId}/setpoint`, `${mode} ${heat} ${cool}`]])
+    if (write.clearEco) {
+      sets.set(`${resourceId}/eco`, 'false')
+    }
+    await this.#runNewestWrite(sets, (signal) => this.#postBatchUpdate(
       encodeTargetTemperatureBatchUpdate(write),
       'cannot write thermostat settings',
-    )
+      signal,
+    ))
   }
 
-  /** Push Eco on/off through BatchUpdateState for one thermostat. */
+  /**
+   * Push Eco on/off through BatchUpdateState for one thermostat.
+   *
+   * @throws {WriteReplacedError} When a newer write for the same thermostat
+   *   took this one's place.
+   */
   async updateEcoMode(resourceId: string, ecoOn: boolean): Promise<void> {
-    await this.#postBatchUpdate(
+    const sets = new Map([[`${resourceId}/eco`, String(ecoOn)]])
+    await this.#runNewestWrite(sets, (signal) => this.#postBatchUpdate(
       encodeEcoModeBatchUpdate(resourceId, ecoOn),
       'cannot write thermostat Eco mode',
-    )
+      signal,
+    ))
   }
 
-  async #postBatchUpdate(body: Buffer, stoppedMessage: string): Promise<void> {
+  /**
+   * Run a write, ending every older one that sets the same thing differently.
+   *
+   * A write can wait seconds for its retry or half a minute for a hung request.
+   * Letting it finish after a newer one would undo what the user asked for last,
+   * and holding the newer one behind it would delay an "off". Writes that agree
+   * are left alone: a scene that turns Eco off and sets a temperature sends
+   * "Eco off" twice.
+   */
+  async #runNewestWrite(
+    sets: ReadonlyMap<string, string>,
+    write: (signal: AbortSignal) => Promise<void>,
+  ): Promise<void> {
+    for (const older of this.#activeWrites) {
+      const isContradicted = [...sets].some(([setting, value]) => (
+        older.sets.has(setting) && older.sets.get(setting) !== value
+      ))
+      if (isContradicted) {
+        older.replaced.abort()
+      }
+    }
+
+    const active: ActiveWrite = { sets, replaced: new AbortController() }
+    this.#activeWrites.add(active)
+    try {
+      await write(active.replaced.signal)
+    } catch (error) {
+      throw active.replaced.signal.aborted ? new WriteReplacedError() : error
+    } finally {
+      this.#activeWrites.delete(active)
+    }
+  }
+
+  async #postBatchUpdate(body: Buffer, stoppedMessage: string, replaced: AbortSignal): Promise<void> {
     if (this.#isStopped) {
       throw new ConfigurationError(`Nest transport is stopped; ${stoppedMessage}`)
     }
 
     const session = await this.#ensureSession()
     const started = Date.now()
+    const signal = AbortSignal.any([this.#abort.signal, replaced])
 
     try {
       // Retried on transport-level failures only. BatchUpdateState setpoint and
@@ -464,12 +548,12 @@ export class NestTransport {
           session,
           endpoints: this.#options.endpoints,
           body,
-          signal: this.#abort.signal,
+          signal,
           fetchImpl: this.#options.fetchImpl,
         }),
         {
           maxAttempts: BATCH_UPDATE_MAX_ATTEMPTS,
-          signal: this.#abort.signal,
+          signal,
           isRetryable: (error) => error instanceof NetworkError || error instanceof TimeoutError,
           onRetry: (attempt, delayMs, error) => {
             this.#options.metrics?.retry?.()
@@ -783,6 +867,7 @@ export class NestTransport {
         )
 
         this.#observeSessionOpen = false
+        this.#observeFeed.noteSessionEnd(Date.now())
 
         if (result.reason === 'aborted') {
           return
@@ -807,6 +892,7 @@ export class NestTransport {
         )
       } catch (error) {
         this.#observeSessionOpen = false
+        this.#observeFeed.noteSessionEnd(Date.now())
         if (this.#isStopped) {
           return
         }
@@ -921,6 +1007,7 @@ export class NestTransport {
     // long time without one. This counts them only to judge a session productive.
     if (traits.some((trait) => trait.resourceId.startsWith(OBSERVE_DEVICE_PREFIX))) {
       this.#decodedDeviceTraitsThisSession++
+      this.#observeFeed.noteDeviceData()
     }
 
     if (traits.length > 0) {
