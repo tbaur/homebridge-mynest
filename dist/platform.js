@@ -852,12 +852,12 @@ class MyNestPlatform {
      *
      * @returns The write that Nest accepted.
      */
-    async applyThermostatWrite(build, retries) {
-        return this.#requireTransport().updateThermostatSettings(build, retries);
+    async applyThermostatWrite(build, retries, maxAttempts) {
+        return this.#requireTransport().updateThermostatSettings(build, retries, maxAttempts);
     }
     /** Set Eco on one thermostat. The same terms as {@link applyThermostatWrite}. */
-    async applyEcoWrite(deviceId, ecoOn, retries) {
-        await this.#requireTransport().updateEcoMode((0, classify_1.toResourceId)(deviceId), ecoOn, retries);
+    async applyEcoWrite(deviceId, ecoOn, retries, maxAttempts) {
+        await this.#requireTransport().updateEcoMode((0, classify_1.toResourceId)(deviceId), ecoOn, retries, maxAttempts);
     }
     #requireTransport() {
         if (!this.#transport) {

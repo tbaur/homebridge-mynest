@@ -16,9 +16,9 @@
  * off. It then carries what the older one asked for too.
  *
  * An overtaken write gets no retry, but its request is left to finish. When Nest
- * takes it after a newer one, it has undone that one, and what Nest took since
- * then goes out once more. A report can show that before the answer, or without
- * one.
+ * can have taken it after a newer one, it has undone that one, and what Nest took
+ * since then goes out once more. A report can show that before the answer, or
+ * without one.
  *
  * A HomeKit request is done when Nest takes a write that carries it, also when
  * a newer mode or setpoint replaced its value on the way. A replaced Eco
@@ -115,11 +115,12 @@ class ThermostatQueue {
      */
     noteReport(judge) {
         for (const write of this.#overtaken) {
-            const isUndone = this.#hooks.hasUndone(write.change, write.since ?? {});
-            if (isUndone !== false) {
-                // It lands only once, so an answer after this says nothing new.
+            const hasLanded = this.#hooks.hasLanded(write.change);
+            if (hasLanded) {
+                this.#noteLate(write);
+            }
+            else if (hasLanded === undefined) {
                 this.#overtaken.delete(write);
-                this.#repeat = isUndone ? { ...this.#repeat, ...write.since } : this.#repeat;
             }
         }
         for (const write of this.#current) {
@@ -127,6 +128,7 @@ class ThermostatQueue {
             if (verdict === true) {
                 this.#noteTaken(write);
                 this.#overtake(write);
+                write.isReported = true;
             }
             else if (verdict) {
                 this.#answer(write, verdict);
@@ -176,13 +178,10 @@ class ThermostatQueue {
         void Promise.all(writes.map((write) => this.#send(write))).then(() => next.pace?.release());
     };
     async #send({ change, requests }) {
-        const write = { change, requests, sentAtMs: Date.now(), retries: new AbortController(), since: null };
-        const answer = this.#hooks.send(change, write.retries.signal);
+        const retries = new AbortController();
+        const write = { change, requests, sentAtMs: Date.now(), retries, since: null, isUnsure: false, isReported: false };
+        const answer = this.#hooks.send(change, retries.signal, requests.length === 0);
         this.#current.add(write);
-        if (requests.length === 0) {
-            // Nobody waits for a repeat. It gets one attempt, and that is out by now.
-            write.retries.abort();
-        }
         const result = await answer;
         const isCurrent = this.#current.delete(write);
         if (isCurrent && !(result instanceof Error)) {
@@ -194,9 +193,8 @@ class ThermostatQueue {
         else if (isCurrent) {
             this.#answer(write, result);
         }
-        else if (!(result instanceof Error) && this.#overtaken.delete(write)) {
-            this.#repeat = write.since ? { ...this.#repeat, ...write.since } : this.#repeat;
-            this.#answer(write);
+        else if (!(result instanceof Error) && this.#overtaken.has(write)) {
+            this.#noteLate(write);
         }
         else if (result instanceof errors_1.NestError && result.httpStatus !== undefined) {
             // Nest refused it. Without any answer, a report can still show that it landed.
@@ -211,8 +209,17 @@ class ThermostatQueue {
     }
     #noteTaken(write, sent = write.change) {
         this.#overtaken.forEach((older) => { older.since = { ...older.since, ...sent }; });
-        this.#repeat &&= { ...this.#repeat, ...sent };
+        if (this.#repeat || write.isUnsure) {
+            this.#repeat = { ...this.#repeat, ...sent };
+        }
         this.#answer(write, sent);
+    }
+    /** Nest took an overtaken write. It lands only once, so nothing that comes after this says anything new. */
+    #noteLate(write) {
+        this.#overtaken.delete(write);
+        this.#repeat = write.since ? { ...this.#repeat, ...write.since } : this.#repeat;
+        this.#current.forEach((newer) => { newer.isUnsure ||= !write.isReported; });
+        this.#answer(write);
     }
     /** What the next write takes over from this one. Of a repeat, only what may still go out. */
     #readCarried(write) {
@@ -225,7 +232,7 @@ class ThermostatQueue {
     }
     #answer(write, result) {
         write.requests.forEach((request) => request.settle(result instanceof Error ? result : undefined));
-        this.#hooks.onAnswered(write.change, result);
+        this.#hooks.onAnswered(write.change, result, write.requests.length === 0);
     }
 }
 exports.ThermostatQueue = ThermostatQueue;

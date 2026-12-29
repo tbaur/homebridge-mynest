@@ -58,10 +58,10 @@ class ThermostatAccessory extends base_1.NestAccessory {
     /** The HomeKit request that is being read. Closes at the end of this tick. */
     #openRequest = null;
     #queue = new thermostat_queue_1.ThermostatQueue({
-        send: (change, retries) => this.#send(change, retries),
-        onAnswered: (change, result) => this.#noteAnswered(change, result),
+        send: (change, retries, isRepeat) => this.#send(change, retries, isRepeat ? 1 : undefined),
+        onAnswered: (change, result, isRepeat) => this.#noteAnswered(change, result, isRepeat),
         readRepeatable: (change) => this.#readRepeatable(change),
-        hasUndone: (change, since) => this.#hasUndone(change, since),
+        hasLanded: (change) => this.#hasLanded(change),
     });
     /** Every write that Nest can still report. */
     #recent = [];
@@ -297,7 +297,7 @@ class ThermostatAccessory extends base_1.NestAccessory {
         return Object.keys(this.#queue.pending).length > 0;
     }
     /** Make one request to Nest, for the setpoints or for Eco. */
-    async #send(change, retries) {
+    async #send(change, retries, maxAttempts) {
         this.#forgetSettledWrites();
         let sent = change;
         // Built again for every attempt, from what Nest reports by then. Someone can
@@ -311,12 +311,12 @@ class ThermostatAccessory extends base_1.NestAccessory {
         };
         try {
             if ((0, thermostat_write_1.hasSetpoints)(change)) {
-                const write = await this.platform.applyThermostatWrite(build, retries);
+                const write = await this.platform.applyThermostatWrite(build, retries, maxAttempts);
                 this.log.info(`${this.identity.name}: ${(0, thermostat_write_1.formatThermostatUpdateLog)(write)}`);
             }
             else {
                 build();
-                await this.platform.applyEcoWrite(this.deviceId, change.isEcoActive === true, retries);
+                await this.platform.applyEcoWrite(this.deviceId, change.isEcoActive === true, retries, maxAttempts);
             }
             return sent;
         }
@@ -342,11 +342,10 @@ class ThermostatAccessory extends base_1.NestAccessory {
             && (0, thermostat_write_1.leaveOutForeign)(change, this.state, this.#recent).mode === undefined;
         return isOverruled && new Error('the mode was changed somewhere else meanwhile');
     }
-    /** Whether Nest reports exactly what an overtaken write sent, instead of what it took since. */
-    #hasUndone(change, since) {
+    /** Whether Nest reports exactly what an overtaken write sent. `undefined` once that is too old to land. */
+    #hasLanded(change) {
         const sent = this.#recent.find((write) => write.change === change)?.sent;
-        return sent && !(0, thermostat_write_1.isChangeReported)(this.state, since)
-            && this.#isProven(change, (0, thermostat_write_1.hasSetpoints)(change) ? { ...sent, isEcoActive: change.isEcoActive } : change);
+        return sent && this.#isProven(change, (0, thermostat_write_1.hasSetpoints)(change) ? { ...sent, isEcoActive: change.isEcoActive } : change);
     }
     /** Whether only this write explains what Nest reports: it was not so before, and no other write of ours sent it. */
     #isProven(change, values = change) {
@@ -377,12 +376,12 @@ class ThermostatAccessory extends base_1.NestAccessory {
      *
      * @param result What Nest took, if that is the newest, or why it failed.
      */
-    #noteAnswered(change, result) {
+    #noteAnswered(change, result, isRepeat) {
         if (result instanceof Error && (0, thermostat_write_1.hasSetpoints)(change)) {
             this.log.warn(`${this.identity.name}: update failed: ${(0, sanitizers_1.sanitizeError)(result)}`);
         }
         else if (result && !(result instanceof Error)) {
-            this.#noteTaken(result);
+            this.#noteTaken(result, isRepeat);
         }
         this.#answeredAtMs = Date.now();
         if (!this.#isBusy()) {
@@ -390,8 +389,13 @@ class ThermostatAccessory extends base_1.NestAccessory {
             this.#isContested = false;
         }
     }
-    /** Show what Nest took until Nest reports it. */
-    #noteTaken(sent) {
+    /**
+     * Show what Nest took until Nest reports it.
+     *
+     * Nest can report a repeat already, from the first time. Then the report of the
+     * write that undid it can still come in between, but not for long.
+     */
+    #noteTaken(sent, isRepeat) {
         const { isEcoActive, ...setpoints } = sent;
         // With Eco unknown, "Eco off" is a precaution that Nest may never echo. Only
         // Observe carries Eco, so without it nothing would ever confirm it.
@@ -399,20 +403,22 @@ class ThermostatAccessory extends base_1.NestAccessory {
         if ((0, thermostat_write_1.hasSetpoints)(sent)) {
             const older = this.#unconfirmedChange;
             const change = { ...older?.change, ...setpoints };
+            const isEarly = isRepeat && (0, thermostat_write_1.isChangeReported)(this.state, change);
+            const maxMs = isEarly ? settings_1.LATE_REPORT_MS : settings_1.THERMOSTAT_WRITE_ECHO_MAX_MS;
             this.#unconfirmedChange = {
                 change,
                 active: (0, thermostat_write_1.readActiveMode)((0, thermostat_write_1.applyChange)(this.state, change)),
-                sentAtMs: Date.now(),
-                stale: older ? older.stale ?? this.state : null,
+                expiresAtMs: Date.now() + maxMs,
+                stale: older || isEarly ? older?.stale ?? this.state : null,
             };
-            this.#startEchoTimer('change', () => {
+            this.#startEchoTimer('change', maxMs, () => {
                 const isReported = this.#isReported(this.#unconfirmedChange);
                 this.#unconfirmedChange = null;
                 return isReported;
             });
         }
         if (isEcoActive !== undefined && isEcoKnown && this.identity.sources.observe) {
-            this.#awaitEcoEcho(isEcoActive);
+            this.#awaitEcoEcho(isEcoActive, isRepeat);
         }
         this.#forgetSettledWrites();
     }
@@ -440,8 +446,7 @@ class ThermostatAccessory extends base_1.NestAccessory {
         return this.#unconfirmedEco ? { ...state, isEcoActive: this.#unconfirmedEco.ecoOn } : state;
     }
     #forgetSettledWrites() {
-        const isExpired = (sentAtMs) => Date.now() - sentAtMs > settings_1.THERMOSTAT_WRITE_ECHO_MAX_MS;
-        this.#recent = this.#recent.filter(({ atMs }) => !isExpired(atMs));
+        this.#recent = this.#recent.filter(({ atMs }) => Date.now() - atMs <= settings_1.THERMOSTAT_WRITE_ECHO_MAX_MS);
         const sent = this.#unconfirmedChange;
         if (sent?.stale && (0, thermostat_write_1.hasOtherSetpoints)(this.state, sent.stale)) {
             this.#unconfirmedChange = { ...sent, stale: null };
@@ -450,7 +455,7 @@ class ThermostatAccessory extends base_1.NestAccessory {
             this.#unconfirmedChange = null;
             this.#stopEchoTimer('change');
         }
-        else if (sent && isExpired(sent.sentAtMs)) {
+        else if (sent && Date.now() > sent.expiresAtMs) {
             this.#unconfirmedChange = null;
         }
         const eco = this.#unconfirmedEco;
@@ -461,7 +466,7 @@ class ThermostatAccessory extends base_1.NestAccessory {
             this.#unconfirmedEco = null;
             this.#stopEchoTimer('Eco change');
         }
-        else if (eco && isExpired(eco.sentAtMs)) {
+        else if (eco && Date.now() > eco.expiresAtMs) {
             this.#unconfirmedEco = null;
         }
     }
@@ -538,14 +543,16 @@ class ThermostatAccessory extends base_1.NestAccessory {
         }
         this.log.info(`${this.identity.name}: Eco ${ecoOn ? 'on' : 'off'}`);
     }
-    #awaitEcoEcho(ecoOn) {
+    #awaitEcoEcho(ecoOn, isRepeat) {
         const older = this.#unconfirmedEco;
+        const isEarly = isRepeat && ecoOn === this.state.isEcoActive;
+        const maxMs = isEarly ? settings_1.LATE_REPORT_MS : settings_1.THERMOSTAT_WRITE_ECHO_MAX_MS;
         this.#unconfirmedEco = {
             ecoOn,
-            sentAtMs: Date.now(),
-            stale: older ? older.stale ?? this.state.isEcoActive : null,
+            expiresAtMs: Date.now() + maxMs,
+            stale: older || isEarly ? older?.stale ?? this.state.isEcoActive : null,
         };
-        this.#startEchoTimer('Eco change', () => {
+        this.#startEchoTimer('Eco change', maxMs, () => {
             const isSame = this.#unconfirmedEco?.ecoOn === this.state.isEcoActive;
             this.#unconfirmedEco = null;
             return isSame;
@@ -557,15 +564,15 @@ class ThermostatAccessory extends base_1.NestAccessory {
      *
      * @param forget Drops the change. Returns whether Nest reports it after all.
      */
-    #startEchoTimer(change, forget) {
+    #startEchoTimer(change, maxMs, forget) {
         this.#stopEchoTimer(change);
         const timer = setTimeout(() => {
             this.#echoTimers.delete(change);
             if (!forget()) {
-                this.log.warn(`${this.identity.name}: ${change} not confirmed in ${settings_1.THERMOSTAT_WRITE_ECHO_MAX_MS / 1000}s, showing Nest state`);
+                this.log.warn(`${this.identity.name}: ${change} not confirmed in ${maxMs / 1000}s, showing Nest state`);
             }
             this.binder.refresh();
-        }, settings_1.THERMOSTAT_WRITE_ECHO_MAX_MS);
+        }, maxMs);
         // Homebridge owns the process lifetime; this must not hold Node open.
         timer.unref?.();
         this.#echoTimers.set(change, timer);

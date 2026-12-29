@@ -15,9 +15,9 @@
  * off. It then carries what the older one asked for too.
  *
  * An overtaken write gets no retry, but its request is left to finish. When Nest
- * takes it after a newer one, it has undone that one, and what Nest took since
- * then goes out once more. A report can show that before the answer, or without
- * one.
+ * can have taken it after a newer one, it has undone that one, and what Nest took
+ * since then goes out once more. A report can show that before the answer, or
+ * without one.
  *
  * A HomeKit request is done when Nest takes a write that carries it, also when
  * a newer mode or setpoint replaced its value on the way. A replaced Eco
@@ -41,17 +41,17 @@ export interface QueuedWrite {
 export interface QueueHooks {
     /**
      * Makes one request to Nest. Never rejects. `retries` ends the retries, but a
-     * request that is out is left to finish.
+     * request that is out is left to finish. A repeat gets no retry.
      *
      * @returns The change as Nest will report it, or why Nest did not take it.
      */
-    readonly send: (change: ThermostatChange, retries: AbortSignal) => Promise<ThermostatChange | Error>;
+    readonly send: (change: ThermostatChange, retries: AbortSignal, isRepeat: boolean) => Promise<ThermostatChange | Error>;
     /** Called after an answer to HomeKit. `result` is what Nest took, if it is the newest, or why it failed. */
-    readonly onAnswered: (change: ThermostatChange, result?: ThermostatChange | Error) => void;
+    readonly onAnswered: (change: ThermostatChange, result: ThermostatChange | Error | undefined, isRepeat: boolean) => void;
     /** The part of a change that may go out although nobody asks for it at that moment. */
     readonly readRepeatable: (change: ThermostatChange) => ThermostatChange;
-    /** Whether Nest reports an overtaken change instead of what it took since. `undefined` when it no longer can. */
-    readonly hasUndone: (change: ThermostatChange, since: ThermostatChange) => boolean | undefined;
+    /** Whether a report proves that Nest took an overtaken change. `undefined` when it no longer can. */
+    readonly hasLanded: (change: ThermostatChange) => boolean | undefined;
 }
 /**
  * Lets only a few writes of a house-wide command out at the same time.

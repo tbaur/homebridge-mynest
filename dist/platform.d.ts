@@ -35,9 +35,9 @@ export declare class MyNestPlatform implements DynamicPlatformPlugin {
      *
      * @returns The write that Nest accepted.
      */
-    applyThermostatWrite(build: () => ThermostatSetpointWrite, retries: AbortSignal): Promise<ThermostatSetpointWrite>;
+    applyThermostatWrite(build: () => ThermostatSetpointWrite, retries: AbortSignal, maxAttempts?: number): Promise<ThermostatSetpointWrite>;
     /** Set Eco on one thermostat. The same terms as {@link applyThermostatWrite}. */
-    applyEcoWrite(deviceId: string, ecoOn: boolean, retries: AbortSignal): Promise<void>;
+    applyEcoWrite(deviceId: string, ecoOn: boolean, retries: AbortSignal, maxAttempts?: number): Promise<void>;
     /**
      * Set Eco on every published Nest thermostat.
      *

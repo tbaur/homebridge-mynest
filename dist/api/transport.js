@@ -330,20 +330,20 @@ class NestTransport {
      * @param retries Ends the retries. A request that is out is left to finish.
      * @returns The write that Nest accepted.
      */
-    async updateThermostatSettings(build, retries) {
+    async updateThermostatSettings(build, retries, maxAttempts) {
         let write = build();
         await this.#postBatchUpdate(() => {
             write = build();
             return (0, thermostat_write_1.encodeTargetTemperatureBatchUpdate)(write);
-        }, 'cannot write thermostat settings', retries);
+        }, 'cannot write thermostat settings', retries, maxAttempts);
         return write;
     }
     /** Push Eco on/off through BatchUpdateState for one thermostat. */
-    async updateEcoMode(resourceId, ecoOn, retries) {
-        await this.#postBatchUpdate(() => (0, thermostat_write_1.encodeEcoModeBatchUpdate)(resourceId, ecoOn), 'cannot write thermostat Eco mode', retries);
+    async updateEcoMode(resourceId, ecoOn, retries, maxAttempts) {
+        await this.#postBatchUpdate(() => (0, thermostat_write_1.encodeEcoModeBatchUpdate)(resourceId, ecoOn), 'cannot write thermostat Eco mode', retries, maxAttempts);
     }
     /** @param encode Makes the body. Called for every attempt. */
-    async #postBatchUpdate(encode, stoppedMessage, retries) {
+    async #postBatchUpdate(encode, stoppedMessage, retries, maxAttempts = settings_1.BATCH_UPDATE_MAX_ATTEMPTS) {
         if (this.#isStopped) {
             throw new errors_1.ConfigurationError(`Nest transport is stopped; ${stoppedMessage}`);
         }
@@ -367,7 +367,7 @@ class NestTransport {
                     fetchImpl: this.#options.fetchImpl,
                 });
             }, {
-                maxAttempts: settings_1.BATCH_UPDATE_MAX_ATTEMPTS,
+                maxAttempts,
                 signal: AbortSignal.any([this.#abort.signal, retries]),
                 isRetryable: (error) => error instanceof errors_1.NetworkError || error instanceof errors_1.TimeoutError,
                 onRetry: (attempt, delayMs, error) => {

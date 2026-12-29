@@ -15,6 +15,7 @@ import { WRITE_HANG_MS } from '../../../src/settings'
 interface OpenWrite {
   readonly change: ThermostatChange
   readonly retries: AbortSignal
+  readonly isRepeat: boolean
   readonly accept: () => void
   /** Nest never answers. */
   readonly fail: () => void
@@ -27,7 +28,7 @@ describe('ThermostatQueue', () => {
   let answered: Array<string | undefined>
   let queue: ThermostatQueue
   let readRepeatable: jest.Mock<ThermostatChange, [ThermostatChange]>
-  let hasUndone: jest.Mock<boolean | undefined, [ThermostatChange, ThermostatChange]>
+  let hasLanded: jest.Mock<boolean | undefined, [ThermostatChange]>
 
   beforeEach(() => {
     jest.useFakeTimers({ now: 0 })
@@ -35,7 +36,7 @@ describe('ThermostatQueue', () => {
     outcomes = {}
     answered = []
     readRepeatable = jest.fn((change: ThermostatChange) => change)
-    hasUndone = jest.fn((_change: ThermostatChange, _since: ThermostatChange): boolean | undefined => false)
+    hasLanded = jest.fn((_change: ThermostatChange): boolean | undefined => false)
     queue = createQueue()
   })
 
@@ -46,10 +47,11 @@ describe('ThermostatQueue', () => {
   /** Writes stay open until the test answers them. */
   function createQueue(): ThermostatQueue {
     return new ThermostatQueue({
-      send: (change, retries) => new Promise((resolve) => {
+      send: (change, retries, isRepeat) => new Promise((resolve) => {
         sent.push({
           change,
           retries,
+          isRepeat,
           accept: () => resolve(change),
           fail: () => resolve(new NetworkError('connection lost')),
           refuse: () => resolve(new ApiResponseError(503, 'Nest 503')),
@@ -57,7 +59,7 @@ describe('ThermostatQueue', () => {
       }),
       onAnswered: (_change, result) => { answered.push(result instanceof Error ? result.message : undefined) },
       readRepeatable,
-      hasUndone,
+      hasLanded,
     })
   }
 
@@ -229,15 +231,31 @@ describe('ThermostatQueue', () => {
       expect(sent).toHaveLength(3)
     })
 
-    it('sends nothing more when Nest took the older one first', async () => {
+    it('does so too when Nest answers the older one first, because it can have taken that one last', async () => {
       queue.add(write('target', heat(22)))
       queue.add(off('off'))
       sent[0]?.accept()
       await flush()
       expect(outcomes).toEqual({ target: 'done' })
+      expect(sent).toHaveLength(2)
       sent[1]?.accept()
       await flush()
+      expect(changes().slice(2)).toEqual([OFF_22])
+      sent[2]?.accept()
+      await flush()
 
+      expect(sent).toHaveLength(3)
+    })
+
+    it('sends nothing more when Nest answers the older one first and refuses the newer one', async () => {
+      queue.add(write('target', heat(22)))
+      queue.add(off('off'))
+      sent[0]?.accept()
+      await flush()
+      sent[1]?.refuse()
+      await flush()
+
+      expect(outcomes).toEqual({ target: 'done', off: 'Nest 503' })
       expect(sent).toHaveLength(2)
     })
 
@@ -246,7 +264,7 @@ describe('ThermostatQueue', () => {
       sent[0]?.accept()
       await flush()
 
-      expect(sent[2]?.retries.aborted).toBe(true)
+      expect(sent.map(({ isRepeat }) => isRepeat)).toEqual([false, false, true])
     })
 
     it('repeats for each of two older ones that Nest takes later', async () => {
@@ -276,8 +294,8 @@ describe('ThermostatQueue', () => {
     })
 
     describe('and a report can show that the older one landed', () => {
-      const report = async (isUndone: boolean | undefined): Promise<void> => {
-        hasUndone.mockReturnValue(isUndone)
+      const report = async (isLanded: boolean | undefined): Promise<void> => {
+        hasLanded.mockReturnValue(isLanded)
         queue.noteReport(() => false)
         await flush()
       }
@@ -290,7 +308,7 @@ describe('ThermostatQueue', () => {
         end()
         await flush()
         await report(true)
-        expect(hasUndone).toHaveBeenCalledWith(heat(22), OFF_22)
+        expect(hasLanded).toHaveBeenCalledWith(heat(22))
         expect(changes().slice(2)).toEqual([OFF_22])
 
         // Neither the answer nor another report says anything new.
@@ -300,18 +318,29 @@ describe('ThermostatQueue', () => {
         expect(sent).toHaveLength(3)
       })
 
+      it('treats the report as the answer while the newer one is still open', async () => {
+        queue.add(write('target', heat(22)))
+        queue.add(off('off'))
+        await report(true)
+        expect(outcomes).toEqual({ target: 'done' })
+        sent[1]?.accept()
+        await flush()
+
+        expect(changes().slice(2)).toEqual([OFF_22])
+      })
+
       it('asks nothing about one that Nest refused, or that can no longer land', async () => {
         await overtakeWithOff()
         sent[0]?.refuse()
         await flush()
         await report(true)
-        expect(hasUndone).not.toHaveBeenCalled()
+        expect(hasLanded).not.toHaveBeenCalled()
 
         queue.add(write('cool', { mode: 'cool' }))
         queue.add(off('again'))
         await report(undefined)
         await report(true)
-        expect(hasUndone).toHaveBeenCalledTimes(1)
+        expect(hasLanded).toHaveBeenCalledTimes(1)
       })
     })
 

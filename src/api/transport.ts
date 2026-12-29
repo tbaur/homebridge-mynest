@@ -525,6 +525,7 @@ export class NestTransport {
   async updateThermostatSettings(
     build: () => ThermostatSetpointWrite,
     retries: AbortSignal,
+    maxAttempts?: number,
   ): Promise<ThermostatSetpointWrite> {
     let write = build()
     await this.#postBatchUpdate(
@@ -534,21 +535,28 @@ export class NestTransport {
       },
       'cannot write thermostat settings',
       retries,
+      maxAttempts,
     )
     return write
   }
 
   /** Push Eco on/off through BatchUpdateState for one thermostat. */
-  async updateEcoMode(resourceId: string, ecoOn: boolean, retries: AbortSignal): Promise<void> {
+  async updateEcoMode(resourceId: string, ecoOn: boolean, retries: AbortSignal, maxAttempts?: number): Promise<void> {
     await this.#postBatchUpdate(
       () => encodeEcoModeBatchUpdate(resourceId, ecoOn),
       'cannot write thermostat Eco mode',
       retries,
+      maxAttempts,
     )
   }
 
   /** @param encode Makes the body. Called for every attempt. */
-  async #postBatchUpdate(encode: () => Buffer, stoppedMessage: string, retries: AbortSignal): Promise<void> {
+  async #postBatchUpdate(
+    encode: () => Buffer,
+    stoppedMessage: string,
+    retries: AbortSignal,
+    maxAttempts = BATCH_UPDATE_MAX_ATTEMPTS,
+  ): Promise<void> {
     if (this.#isStopped) {
       throw new ConfigurationError(`Nest transport is stopped; ${stoppedMessage}`)
     }
@@ -576,7 +584,7 @@ export class NestTransport {
           })
         },
         {
-          maxAttempts: BATCH_UPDATE_MAX_ATTEMPTS,
+          maxAttempts,
           signal: AbortSignal.any([this.#abort.signal, retries]),
           isRetryable: (error) => error instanceof NetworkError || error instanceof TimeoutError,
           onRetry: (attempt, delayMs, error) => {

@@ -705,7 +705,7 @@ describe('ThermostatAccessory', () => {
 
     await eco.getCharacteristic(Characteristic.On).handleSetRequest(true)
 
-    expect(platform.applyEcoWrite).toHaveBeenCalledWith('THERM01', true, expect.any(AbortSignal))
+    expect(platform.applyEcoWrite).toHaveBeenCalledWith('THERM01', true, expect.any(AbortSignal), undefined)
     expect(log.infos.join('\n')).toMatch(/Zone One Thermostat: Eco on/)
   })
 

@@ -104,6 +104,12 @@ export declare const THERMOSTAT_WRITE_ECHO_MAX_MS = 60000;
  */
 export declare const WRITE_HANG_MS = 4000;
 /**
+ * How long the report of an older thermostat change can still come once a newer
+ * one went out again. A change that somebody makes at the wall is not shown
+ * before that.
+ */
+export declare const LATE_REPORT_MS = 4000;
+/**
  * How long after the answer to one phone HAP can still tell it what another one
  * set before. HAP collects its events for a quarter of a second.
  */

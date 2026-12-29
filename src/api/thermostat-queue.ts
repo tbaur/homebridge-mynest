@@ -15,9 +15,9 @@
  * off. It then carries what the older one asked for too.
  *
  * An overtaken write gets no retry, but its request is left to finish. When Nest
- * takes it after a newer one, it has undone that one, and what Nest took since
- * then goes out once more. A report can show that before the answer, or without
- * one.
+ * can have taken it after a newer one, it has undone that one, and what Nest took
+ * since then goes out once more. A report can show that before the answer, or
+ * without one.
  *
  * A HomeKit request is done when Nest takes a write that carries it, also when
  * a newer mode or setpoint replaced its value on the way. A replaced Eco
@@ -50,22 +50,26 @@ interface OpenWrite extends QueuedWrite {
   readonly retries: AbortController
   /** What Nest took after this one was overtaken. */
   since: ThermostatChange | null
+  /** An older one landed while this one was open, so either can have been the last. */
+  isUnsure: boolean
+  /** A report has shown that Nest took it, so every newer one came after it. */
+  isReported: boolean
 }
 
 export interface QueueHooks {
   /**
    * Makes one request to Nest. Never rejects. `retries` ends the retries, but a
-   * request that is out is left to finish.
+   * request that is out is left to finish. A repeat gets no retry.
    *
    * @returns The change as Nest will report it, or why Nest did not take it.
    */
-  readonly send: (change: ThermostatChange, retries: AbortSignal) => Promise<ThermostatChange | Error>
+  readonly send: (change: ThermostatChange, retries: AbortSignal, isRepeat: boolean) => Promise<ThermostatChange | Error>
   /** Called after an answer to HomeKit. `result` is what Nest took, if it is the newest, or why it failed. */
-  readonly onAnswered: (change: ThermostatChange, result?: ThermostatChange | Error) => void
+  readonly onAnswered: (change: ThermostatChange, result: ThermostatChange | Error | undefined, isRepeat: boolean) => void
   /** The part of a change that may go out although nobody asks for it at that moment. */
   readonly readRepeatable: (change: ThermostatChange) => ThermostatChange
-  /** Whether Nest reports an overtaken change instead of what it took since. `undefined` when it no longer can. */
-  readonly hasUndone: (change: ThermostatChange, since: ThermostatChange) => boolean | undefined
+  /** Whether a report proves that Nest took an overtaken change. `undefined` when it no longer can. */
+  readonly hasLanded: (change: ThermostatChange) => boolean | undefined
 }
 
 /**
@@ -163,11 +167,11 @@ export class ThermostatQueue {
    */
   noteReport(judge: (change: ThermostatChange) => Error | boolean): void {
     for (const write of this.#overtaken) {
-      const isUndone = this.#hooks.hasUndone(write.change, write.since ?? {})
-      if (isUndone !== false) {
-        // It lands only once, so an answer after this says nothing new.
+      const hasLanded = this.#hooks.hasLanded(write.change)
+      if (hasLanded) {
+        this.#noteLate(write)
+      } else if (hasLanded === undefined) {
         this.#overtaken.delete(write)
-        this.#repeat = isUndone ? { ...this.#repeat, ...write.since } : this.#repeat
       }
     }
     for (const write of this.#current) {
@@ -175,6 +179,7 @@ export class ThermostatQueue {
       if (verdict === true) {
         this.#noteTaken(write)
         this.#overtake(write)
+        write.isReported = true
       } else if (verdict) {
         this.#answer(write, verdict)
         this.#overtake(write)
@@ -227,13 +232,10 @@ export class ThermostatQueue {
   }
 
   async #send({ change, requests }: QueuedWrite): Promise<void> {
-    const write: OpenWrite = { change, requests, sentAtMs: Date.now(), retries: new AbortController(), since: null }
-    const answer = this.#hooks.send(change, write.retries.signal)
+    const retries = new AbortController()
+    const write: OpenWrite = { change, requests, sentAtMs: Date.now(), retries, since: null, isUnsure: false, isReported: false }
+    const answer = this.#hooks.send(change, retries.signal, requests.length === 0)
     this.#current.add(write)
-    if (requests.length === 0) {
-      // Nobody waits for a repeat. It gets one attempt, and that is out by now.
-      write.retries.abort()
-    }
 
     const result = await answer
     const isCurrent = this.#current.delete(write)
@@ -243,9 +245,8 @@ export class ThermostatQueue {
       this.#waiting = join(this.#readCarried(write), this.#waiting)
     } else if (isCurrent) {
       this.#answer(write, result)
-    } else if (!(result instanceof Error) && this.#overtaken.delete(write)) {
-      this.#repeat = write.since ? { ...this.#repeat, ...write.since } : this.#repeat
-      this.#answer(write)
+    } else if (!(result instanceof Error) && this.#overtaken.has(write)) {
+      this.#noteLate(write)
     } else if (result instanceof NestError && result.httpStatus !== undefined) {
       // Nest refused it. Without any answer, a report can still show that it landed.
       this.#overtaken.delete(write)
@@ -261,8 +262,18 @@ export class ThermostatQueue {
 
   #noteTaken(write: OpenWrite, sent = write.change): void {
     this.#overtaken.forEach((older) => { older.since = { ...older.since, ...sent } })
-    this.#repeat &&= { ...this.#repeat, ...sent }
+    if (this.#repeat || write.isUnsure) {
+      this.#repeat = { ...this.#repeat, ...sent }
+    }
     this.#answer(write, sent)
+  }
+
+  /** Nest took an overtaken write. It lands only once, so nothing that comes after this says anything new. */
+  #noteLate(write: OpenWrite): void {
+    this.#overtaken.delete(write)
+    this.#repeat = write.since ? { ...this.#repeat, ...write.since } : this.#repeat
+    this.#current.forEach((newer) => { newer.isUnsure ||= !write.isReported })
+    this.#answer(write)
   }
 
   /** What the next write takes over from this one. Of a repeat, only what may still go out. */
@@ -278,6 +289,6 @@ export class ThermostatQueue {
 
   #answer(write: QueuedWrite, result?: ThermostatChange | Error): void {
     write.requests.forEach((request) => request.settle(result instanceof Error ? result : undefined))
-    this.#hooks.onAnswered(write.change, result)
+    this.#hooks.onAnswered(write.change, result, write.requests.length === 0)
   }
 }

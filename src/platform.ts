@@ -1015,13 +1015,14 @@ export class MyNestPlatform implements DynamicPlatformPlugin {
   async applyThermostatWrite(
     build: () => ThermostatSetpointWrite,
     retries: AbortSignal,
+    maxAttempts?: number,
   ): Promise<ThermostatSetpointWrite> {
-    return this.#requireTransport().updateThermostatSettings(build, retries)
+    return this.#requireTransport().updateThermostatSettings(build, retries, maxAttempts)
   }
 
   /** Set Eco on one thermostat. The same terms as {@link applyThermostatWrite}. */
-  async applyEcoWrite(deviceId: string, ecoOn: boolean, retries: AbortSignal): Promise<void> {
-    await this.#requireTransport().updateEcoMode(toResourceId(deviceId), ecoOn, retries)
+  async applyEcoWrite(deviceId: string, ecoOn: boolean, retries: AbortSignal, maxAttempts?: number): Promise<void> {
+    await this.#requireTransport().updateEcoMode(toResourceId(deviceId), ecoOn, retries, maxAttempts)
   }
 
   #requireTransport(): NestTransport {
