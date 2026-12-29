@@ -25,6 +25,8 @@ exports.readIndirectFloat = readIndirectFloat;
 exports.readTemperatureC = readTemperatureC;
 exports.readHumidity = readHumidity;
 exports.isPlausibleTemperature = isPlausibleTemperature;
+exports.pickReading = pickReading;
+exports.readPlausibleRestTemperature = readPlausibleRestTemperature;
 exports.readEnum = readEnum;
 /** Read a nested property path, returning `undefined` at the first gap. */
 function readPath(source, path) {
@@ -102,6 +104,26 @@ function isPlausibleTemperature(celsius) {
     // duplicating the bounds as literals let the reader and the published range
     // disagree at exactly the boundary they are meant to share.
     return celsius >= settings_1.MIN_REPORTED_TEMPERATURE_C && celsius <= settings_1.MAX_REPORTED_TEMPERATURE_C;
+}
+/**
+ * Choose between the two feeds' readings of one temperature.
+ *
+ * Observe wins, because it is the live push channel, unless only the REST
+ * reading is current.
+ */
+function pickReading(options) {
+    const { observe, rest, isFeedCurrent } = options;
+    const isRestPreferred = isFeedCurrent?.observe === false && isFeedCurrent.rest;
+    if (observe !== undefined && !(isRestPreferred && rest !== undefined)) {
+        return { temperatureC: observe, readingSource: 'observe' };
+    }
+    return rest === undefined ? {} : { temperatureC: rest, readingSource: 'rest' };
+}
+/** A temperature from a REST bucket, when it is one a building can produce. */
+function readPlausibleRestTemperature(value) {
+    return typeof value === 'number' && Number.isFinite(value) && isPlausibleTemperature(value)
+        ? value
+        : undefined;
 }
 /** An enum protobufjs rendered as its symbolic name. */
 function readEnum(source, ...path) {

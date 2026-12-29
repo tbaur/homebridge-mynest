@@ -101,6 +101,16 @@ describe('formatDiagnosticLine', () => {
     expect(line).toContain('obs blocked-403 rest stopped')
   })
 
+  it('does not call a transport live that waits for a sign-in', () => {
+    const base = snapshot()
+    const line = formatDiagnosticLine({
+      ...base,
+      transport: { ...base.transport, observeState: 'sign_in_refused', restState: 'sign_in_refused' },
+    })
+
+    expect(line).toContain('obs sign-in refused rest sign-in refused')
+  })
+
   it('reports connecting as-is rather than claiming a live stream', () => {
     const base = snapshot()
     const line = formatDiagnosticLine({

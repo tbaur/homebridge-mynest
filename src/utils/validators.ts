@@ -33,8 +33,34 @@ const SETUP_HINT = 'See docs/AUTH.md for how to copy it.'
 /** A cookie header always carries Google's session cookie under this name. */
 const REQUIRED_COOKIE = 'SID'
 
-function parseBoolean(value: unknown, fallback: boolean): boolean {
-  return typeof value === 'boolean' ? value : fallback
+function parseBoolean(value: unknown, fallback: boolean, title: string, warnings: string[]): boolean {
+  if (typeof value === 'boolean') {
+    return value
+  }
+  if (value !== undefined && value !== null) {
+    warnings.push(`${title} must be true or false; using ${String(fallback)}`)
+  }
+  return fallback
+}
+
+/**
+ * Parse a setting whose "off" removes something from HomeKit.
+ *
+ * Removing a tile also removes its room, scenes and automations, and correcting
+ * the setting does not bring those back. A value such as `"true"` in a
+ * hand-edited config must not do that.
+ *
+ * @returns `undefined` when the value is neither true nor false.
+ */
+function parseExposure(value: unknown, title: string, warnings: string[]): boolean | undefined {
+  if (typeof value === 'boolean') {
+    return value
+  }
+  if (value === undefined || value === null) {
+    return false
+  }
+  warnings.push(`${title} must be true or false; keeping what is in HomeKit`)
+  return undefined
 }
 
 /**
@@ -104,30 +130,22 @@ function parseCookies(value: unknown): string {
 /**
  * Parse the diagnostics heartbeat interval.
  *
- * `0` (or omitted) disables emission. Sub-floor positive values are raised to
- * the minimum rather than rejected, matching sibling plugins.
+ * `0` (or omitted) disables emission, and so does a value that cannot be used.
+ * Sub-floor positive values are raised to the minimum rather than rejected.
  */
 function parseDiagnosticsInterval(value: unknown, warnings: string[]): number {
   if (value === undefined || value === null) {
     return 0
   }
 
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new ConfigurationError('Diagnostics Interval must be a number of seconds')
+  // A log setting must not stop the plugin that carries the smoke alarms.
+  if (typeof value !== 'number' || !(value >= 0 && value <= MAX_DIAGNOSTICS_INTERVAL_SEC)) {
+    warnings.push(`Diagnostics Interval must be a number of seconds from 0 to ${MAX_DIAGNOSTICS_INTERVAL_SEC}; using 0`)
+    return 0
   }
 
   if (value === 0) {
     return 0
-  }
-
-  if (value < 0) {
-    throw new ConfigurationError('Diagnostics Interval cannot be negative')
-  }
-
-  if (value > MAX_DIAGNOSTICS_INTERVAL_SEC) {
-    throw new ConfigurationError(
-      `Diagnostics Interval cannot exceed ${MAX_DIAGNOSTICS_INTERVAL_SEC} seconds`,
-    )
   }
 
   if (value < MIN_DIAGNOSTICS_INTERVAL_SEC) {
@@ -171,16 +189,16 @@ export function validateConfig(raw: MyNestPlatformConfig): ConfigValidationResul
     name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : PLATFORM_NAME,
     issueToken: parseIssueToken(raw.issueToken),
     cookies: parseCookies(raw.cookies),
-    fieldTest: parseBoolean(raw.fieldTest, false),
-    allowThermostatControl: parseBoolean(raw.allowThermostatControl, false),
-    exposeGlobalEcoSwitch: parseBoolean(raw.exposeGlobalEcoSwitch, false),
-    exposeProtectOccupancy: parseBoolean(raw.exposeProtectOccupancy, true),
-    exposeProtectTemperature: parseBoolean(raw.exposeProtectTemperature, false),
+    fieldTest: parseBoolean(raw.fieldTest, false, 'Field Test', warnings),
+    allowThermostatControl: parseBoolean(raw.allowThermostatControl, false, 'Allow Thermostat Control', warnings),
+    exposeGlobalEcoSwitch: parseExposure(raw.exposeGlobalEcoSwitch, 'Expose Global Eco Switch', warnings),
+    exposeProtectOccupancy: parseBoolean(raw.exposeProtectOccupancy, true, 'Expose Protect Occupancy', warnings),
+    exposeProtectTemperature: parseExposure(raw.exposeProtectTemperature, 'Expose Protect Temperature', warnings),
     ignoredDeviceIds: parseIgnoredIds(raw.ignoredDeviceIds, warnings),
     diagnosticsInterval: parseDiagnosticsInterval(raw.diagnosticsInterval, warnings),
-    structuredLogs: parseBoolean(raw.structuredLogs, false),
-    pagerdutySignals: parseBoolean(raw.pagerdutySignals, false),
-    debug: parseBoolean(raw.debug, false),
+    structuredLogs: parseBoolean(raw.structuredLogs, false, 'Structured Diagnostic Logs', warnings),
+    pagerdutySignals: parseBoolean(raw.pagerdutySignals, false, 'Send Signals to PagerDuty', warnings),
+    debug: parseBoolean(raw.debug, false, 'Debug Logging', warnings),
   }
 
   if (config.fieldTest) {

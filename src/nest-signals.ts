@@ -33,17 +33,14 @@ export const ALARM_FEED_STALE_SUMMARY =
   'Nest Protect smoke and CO readings are stale. HomeKit may not show an alarm.'
 export const SIGN_IN_REJECTED_SUMMARY =
   'Google sign-in was rejected, or the account is not an admin of the home. This plugin has stopped, so Protect smoke and CO no longer reach HomeKit.'
-export const SESSION_FORMAT_SUMMARY =
-  'Nest changed its session format. This plugin has stopped, so Protect smoke and CO no longer reach HomeKit.'
 export const CONFIG_INVALID_SUMMARY =
   'The Google sign-in settings in Homebridge are missing or invalid. This plugin has stopped, so Protect smoke and CO no longer reach HomeKit.'
 
 /** Why the plugin stopped. The summary depends on it. The signal name does not. */
-export type StopReason = 'sign-in' | 'session' | 'config'
+export type StopReason = 'sign-in' | 'config'
 
 const STOP_SUMMARIES: Record<StopReason, string> = {
   'sign-in': SIGN_IN_REJECTED_SUMMARY,
-  session: SESSION_FORMAT_SUMMARY,
   config: CONFIG_INVALID_SUMMARY,
 }
 

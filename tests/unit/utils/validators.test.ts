@@ -51,6 +51,35 @@ describe('validateConfig', () => {
     expect(config.ignoredDeviceIds.size).toBe(0)
   })
 
+  it('says so, and does not guess, when an on/off setting is not true or false', () => {
+    // Reading "true" as off would remove the global Eco switch, and with it
+    // its room, scenes and automations.
+    const { config, warnings } = validateConfig(base({
+      exposeGlobalEcoSwitch: 'true',
+      exposeProtectTemperature: 1,
+      allowThermostatControl: 'true',
+      exposeProtectOccupancy: 'false',
+    }))
+
+    expect(config.exposeGlobalEcoSwitch).toBeUndefined()
+    expect(config.exposeProtectTemperature).toBeUndefined()
+    expect(config.allowThermostatControl).toBe(false)
+    expect(config.exposeProtectOccupancy).toBe(true)
+    expect(warnings).toEqual([
+      'Allow Thermostat Control must be true or false; using false',
+      'Expose Global Eco Switch must be true or false; keeping what is in HomeKit',
+      'Expose Protect Occupancy must be true or false; using true',
+      'Expose Protect Temperature must be true or false; keeping what is in HomeKit',
+    ])
+  })
+
+  it('reads a null on/off setting as not set', () => {
+    const { config, warnings } = validateConfig(base({ exposeGlobalEcoSwitch: null }))
+
+    expect(config.exposeGlobalEcoSwitch).toBe(false)
+    expect(warnings).toEqual([])
+  })
+
   it('clamps a too-short diagnostics interval with a warning', () => {
     const { config, warnings } = validateConfig(base({ diagnosticsInterval: 10 }))
     expect(config.diagnosticsInterval).toBe(30)
@@ -68,12 +97,11 @@ describe('validateConfig', () => {
     expect(config.diagnosticsInterval).toBe(86_400)
   })
 
-  it('rejects a diagnostics interval above 24 hours', () => {
-    expect(() => validateConfig(base({ diagnosticsInterval: 86_401 }))).toThrow(/86400/)
-  })
+  it.each(['60', true, Number.NaN, -1, 86_401])('leaves diagnostics off, and starts, with an interval of %p', (value) => {
+    const { config, warnings } = validateConfig(base({ diagnosticsInterval: value }))
 
-  it('rejects a negative diagnostics interval', () => {
-    expect(() => validateConfig(base({ diagnosticsInterval: -1 }))).toThrow(/Diagnostics Interval/)
+    expect(config.diagnosticsInterval).toBe(0)
+    expect(warnings).toEqual(['Diagnostics Interval must be a number of seconds from 0 to 86400; using 0'])
   })
 
   it('keeps the values the user set', () => {

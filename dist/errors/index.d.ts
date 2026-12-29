@@ -80,10 +80,24 @@ export declare class ForbiddenError extends NestError {
     });
 }
 /**
+ * Google answered the sign-in with HTTP 403.
+ *
+ * Google names a signed-out cookie, and answers a bad request with 400 or 401.
+ * A 403 can be a block that clears on its own. `SignInRefusals` spaces the next
+ * tries, so it is not retried within a request.
+ */
+export declare class SignInRefusedError extends NestError {
+    readonly code = "SIGN_IN_REFUSED";
+    readonly isRetryable = false;
+    readonly httpStatus = 403;
+    constructor();
+}
+/**
  * The session JSON was accepted but did not carry what the plugin needs.
  *
- * Distinguished from an authentication failure because the remedy is a plugin
- * update, not a new sign-in: it means Nest changed the shape of the response.
+ * Distinguished from an authentication failure because new cookies do not help.
+ * One bad answer passes. If Nest changed the shape of the response, the remedy
+ * is a plugin update. `SignInRefusals` spaces the next tries.
  */
 export declare class SessionShapeError extends NestError {
     readonly code = "SESSION_SHAPE_ERROR";
@@ -164,13 +178,25 @@ export declare class CircuitBreakerError extends NestError {
     get retryAfterMs(): number;
 }
 /**
- * Whether a failure cannot clear without user action or a plugin update.
+ * A thermostat write was dropped because a newer one took its place.
  *
- * A rejected credential, a config problem, or a session this plugin cannot
- * use. Everything else (DNS, TLS, timeouts, 5xx, 403, an open breaker) is
- * transient, and the loops recover from it.
+ * Not retryable: sending it now would undo the newer change.
+ */
+export declare class WriteReplacedError extends NestError {
+    readonly code = "WRITE_REPLACED";
+    readonly isRetryable = false;
+    constructor();
+}
+/**
+ * Whether a failure cannot clear without user action.
+ *
+ * A rejected credential or a config problem. Everything else (DNS, TLS,
+ * timeouts, 5xx, 403, an open breaker, a session answer this plugin cannot use)
+ * can pass, and the loops recover from it.
  */
 export declare function isFatalTransportError(error: unknown): boolean;
+/** Whether a sign-in was refused in a way that can pass, see `SignInRefusals`. */
+export declare function isTemporaryRefusal(error: unknown): error is SignInRefusedError | SessionShapeError;
 /**
  * Whether a failure should count toward opening a Nest transport breaker.
  *

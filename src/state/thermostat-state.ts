@@ -215,15 +215,29 @@ function readEcoActive(state: ObserveState, resourceId: string): boolean | undef
  *
  * Used only for accounts that still report `device` and `shared` buckets. The
  * shapes are simpler here because REST already flattens Nest's indirection.
+ *
+ * REST keeps the setpoint of heat and cool in `target_temperature`, apart from
+ * the two bounds of `range`. Observe has only the two bounds, so the setpoint
+ * is put into the one that its mode runs on. Otherwise a write would send the
+ * bound of a mode that is not in use.
+ *
+ * @param lastHvacMode The mode that a thermostat which is off goes back to. REST
+ *   does not say it.
  */
 export function readThermostatFromRest(
   shared: SharedBucket | undefined,
   device: DeviceBucket | undefined,
+  lastHvacMode?: ThermostatState['lastHvacMode'],
 ): ThermostatState {
+  const mode = readRestMode(shared?.target_temperature_type)
+  const isCoolOnly = shared?.can_cool === true && shared.can_heat === false
+  const setpointMode = mode === 'off' ? lastHvacMode ?? (isCoolOnly ? 'cool' : 'heat') : mode
+  const target = readNumber(shared, 'target_temperature')
+
   return {
     currentTemperatureC: readNumber(shared, 'current_temperature'),
     currentHumidity: readNumber(device, 'current_humidity'),
-    mode: readRestMode(shared?.target_temperature_type),
+    mode,
     activity: shared?.hvac_heater_state === true
       ? 'heating'
       : shared?.hvac_ac_state === true
@@ -231,9 +245,11 @@ export function readThermostatFromRest(
         : shared
           ? 'idle'
           : undefined,
-    targetTemperatureC: readNumber(shared, 'target_temperature'),
-    targetTemperatureLowC: readNumber(shared, 'target_temperature_low'),
-    targetTemperatureHighC: readNumber(shared, 'target_temperature_high'),
+    targetTemperatureC: target,
+    targetTemperatureLowC: (setpointMode === 'heat' ? target : undefined)
+      ?? readNumber(shared, 'target_temperature_low'),
+    targetTemperatureHighC: (setpointMode === 'cool' ? target : undefined)
+      ?? readNumber(shared, 'target_temperature_high'),
     canHeat: typeof shared?.can_heat === 'boolean' ? shared.can_heat : undefined,
     canCool: typeof shared?.can_cool === 'boolean' ? shared.can_cool : undefined,
   }

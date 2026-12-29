@@ -15,8 +15,8 @@
  * nothing external will tell you when it changes.
  */
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.MAX_RESPONSE_BYTES = exports.MIN_RETRY_AFTER_MS = exports.MAX_RETRY_AFTER_MS = exports.OBSERVE_SILENCE_CHECK_MS = exports.FRAME_DECODE_FAILURE_RATIO = exports.FRAME_DECODE_WINDOW = exports.STATUS_HEARTBEAT_MS = exports.LOOP_FAILURE_WARN_EVERY = exports.BATCH_UPDATE_MAX_ATTEMPTS = exports.MAX_REQUEST_ATTEMPTS = exports.COOKIE_STATE_FILE = exports.STATE_DIR = exports.GOOGLE_USER_AGENT = exports.GOOGLE_SIGN_IN_TIMEOUT_MS = exports.NEST_ISSUE_JWT_URL = exports.GOOGLE_ISSUE_TOKEN_PATH = exports.GOOGLE_ISSUE_TOKEN_HOST = exports.SESSION_REJECT_GRACE_MS = exports.NEST_TOKEN_LIFETIME_SEC = exports.SESSION_EXPIRY_MARGIN_MS = exports.FORBIDDEN_REPROBE_MS = exports.FORBIDDEN_FATAL_THRESHOLD = exports.OBSERVE_SNAPSHOT_ABANDON_MS = exports.OBSERVE_SNAPSHOT_SETTLE_MS = exports.OBSERVE_STARTUP_WARN_MS = exports.MIN_SUBSCRIBE_CYCLE_MS = exports.RECONNECT_MAX_MS = exports.RECONNECT_BASE_MS = exports.OBSERVE_IDLE_TIMEOUT_MS = exports.OBSERVE_CONNECT_TIMEOUT_MS = exports.OBSERVE_PING_INTERVAL_MS = exports.OBSERVE_SESSION_MS = exports.REST_RESPONSE_STALE_MS = exports.REST_PROOF_OF_LIFE_MS = exports.REST_ALARM_FEED_STALE_MS = exports.SUBSCRIBE_IDLE_MIN_ELAPSED_RATIO = exports.SUBSCRIBE_TIMEOUT_MS = exports.THERMOSTAT_WRITE_ECHO_MAX_MS = exports.BATCH_UPDATE_TIMEOUT_MS = exports.APP_LAUNCH_TIMEOUT_MS = exports.SESSION_TIMEOUT_MS = exports.APP_LAUNCH_BUCKET_TYPES = exports.WEB_APP_VERSION = exports.USER_AGENT = exports.MANUFACTURER = exports.GLOBAL_ECO_DISPLAY_NAME = exports.GLOBAL_ECO_DEVICE_ID = exports.UUID_PREFIX = exports.PLATFORM_NAME = exports.PLUGIN_NAME = void 0;
-exports.REPORTED_TEMPERATURE_STEP_C = exports.MAX_REPORTED_TEMPERATURE_C = exports.MIN_REPORTED_TEMPERATURE_C = exports.MIN_SETPOINT_SPAN_C = exports.DEFAULT_SETPOINT_SPAN_C = exports.DEFAULT_SETPOINT_C = exports.SETPOINT_STEP_C = exports.MAX_SETPOINT_C = exports.MIN_SETPOINT_C = exports.PROTECT_OCCUPANCY_HOLD_OFF_SEC = exports.MAX_DIAGNOSTICS_INTERVAL_SEC = exports.MIN_DIAGNOSTICS_INTERVAL_SEC = exports.REDISCOVERY_INTERVAL_MS = void 0;
+exports.LOOP_FAILURE_WARN_EVERY = exports.BATCH_UPDATE_MAX_ATTEMPTS = exports.MAX_REQUEST_ATTEMPTS = exports.COOKIE_STATE_FILE = exports.STATE_DIR = exports.GOOGLE_USER_AGENT = exports.GOOGLE_SIGN_IN_TIMEOUT_MS = exports.NEST_ISSUE_JWT_URL = exports.GOOGLE_ISSUE_TOKEN_PATH = exports.GOOGLE_ISSUE_TOKEN_HOST = exports.SESSION_REJECT_GRACE_MS = exports.NEST_TOKEN_LIFETIME_SEC = exports.SIGN_IN_REFUSED_MAX_MS = exports.SIGN_IN_REFUSED_BASE_MS = exports.SESSION_RENEWAL_RETRY_MS = exports.SESSION_EXPIRY_MARGIN_MS = exports.FORBIDDEN_REPROBE_MS = exports.FORBIDDEN_FATAL_THRESHOLD = exports.OBSERVE_SNAPSHOT_ABANDON_MS = exports.OBSERVE_SNAPSHOT_SETTLE_MS = exports.OBSERVE_STARTUP_WARN_MS = exports.MIN_SUBSCRIBE_CYCLE_MS = exports.RECONNECT_MAX_MS = exports.RECONNECT_BASE_MS = exports.FEED_LOSS_GRACE_MS = exports.OBSERVE_IDLE_TIMEOUT_MS = exports.OBSERVE_CONNECT_TIMEOUT_MS = exports.OBSERVE_PING_INTERVAL_MS = exports.OBSERVE_SESSION_MS = exports.REST_RESPONSE_STALE_MS = exports.REST_PROOF_OF_LIFE_MS = exports.REST_ALARM_FEED_STALE_MS = exports.SUBSCRIBE_IDLE_MIN_ELAPSED_RATIO = exports.SUBSCRIBE_TIMEOUT_MS = exports.LATE_EVENT_MS = exports.LATE_REPORT_MS = exports.WRITE_HANG_MS = exports.THERMOSTAT_WRITE_ECHO_MAX_MS = exports.BATCH_UPDATE_TIMEOUT_MS = exports.APP_LAUNCH_TIMEOUT_MS = exports.SESSION_TIMEOUT_MS = exports.APP_LAUNCH_BUCKET_TYPES = exports.WEB_APP_VERSION = exports.USER_AGENT = exports.MANUFACTURER = exports.GLOBAL_ECO_DISPLAY_NAME = exports.GLOBAL_ECO_DEVICE_ID = exports.UUID_PREFIX = exports.PLATFORM_NAME = exports.PLUGIN_NAME = void 0;
+exports.REPORTED_TEMPERATURE_STEP_C = exports.MAX_REPORTED_TEMPERATURE_C = exports.MIN_REPORTED_TEMPERATURE_C = exports.MIN_SETPOINT_SPAN_C = exports.DEFAULT_SETPOINT_SPAN_C = exports.DEFAULT_SETPOINT_C = exports.SETPOINT_STEP_C = exports.MAX_SETPOINT_C = exports.MIN_SETPOINT_C = exports.PROTECT_OCCUPANCY_HOLD_OFF_SEC = exports.MAX_DIAGNOSTICS_INTERVAL_SEC = exports.MIN_DIAGNOSTICS_INTERVAL_SEC = exports.REDISCOVERY_INTERVAL_MS = exports.MAX_RESPONSE_BYTES = exports.MIN_RETRY_AFTER_MS = exports.MAX_RETRY_AFTER_MS = exports.OBSERVE_SILENCE_CHECK_MS = exports.FRAME_DECODE_FAILURE_RATIO = exports.FRAME_DECODE_WINDOW = exports.STATUS_HEARTBEAT_MS = void 0;
 exports.resolveEndpoints = resolveEndpoints;
 exports.appLaunchUrl = appLaunchUrl;
 /** Name used to register the plugin with Homebridge (must match package.json name). */
@@ -112,11 +112,31 @@ exports.APP_LAUNCH_TIMEOUT_MS = 120_000;
  */
 exports.BATCH_UPDATE_TIMEOUT_MS = 30_000;
 /**
- * How long a sent thermostat write is the base for the next one when Nest has
- * not echoed it back. After this, Nest's own state wins again, so a write Nest
- * quietly altered or dropped cannot steer later writes for long.
+ * How long a sent thermostat or Eco write is shown, and is the base for the
+ * next one, when Nest has not echoed it back. After this, Nest's own state wins
+ * again, so a write Nest quietly altered or dropped cannot steer later writes
+ * or stay on the tile for long.
  */
 exports.THERMOSTAT_WRITE_ECHO_MAX_MS = 60_000;
+/**
+ * How long a thermostat write can be on its way before the next one stops
+ * waiting for it and overtakes it. An "off" does not wait at all.
+ *
+ * HomeKit gives up after nine seconds. Under half of that, a change that waited
+ * still has time for its own answer.
+ */
+exports.WRITE_HANG_MS = 4_000;
+/**
+ * How long the report of an older thermostat change can still come once a newer
+ * one went out again. A change that somebody makes at the wall is not shown
+ * before that.
+ */
+exports.LATE_REPORT_MS = 4_000;
+/**
+ * How long after the answer to one phone HAP can still tell it what another one
+ * set before. HAP collects its events for a quarter of a second.
+ */
+exports.LATE_EVENT_MS = 1_000;
 /**
  * How long to hold a REST `subscribe` long-poll open before aborting it.
  *
@@ -198,6 +218,14 @@ exports.OBSERVE_CONNECT_TIMEOUT_MS = 30_000;
  * the failure mode that leaves HomeKit showing stale temperatures indefinitely.
  */
 exports.OBSERVE_IDLE_TIMEOUT_MS = 10 * 60_000;
+/**
+ * How long readings stay in HomeKit after the feed that carries them is lost.
+ *
+ * After this a read answers "No Response", because the last value may be hours
+ * old. Long enough to cover the half-hourly stream recycle, a session renewal,
+ * and a router that restarts, so none of those flash "No Response".
+ */
+exports.FEED_LOSS_GRACE_MS = 5 * 60_000;
 /** Delay before the first reconnect attempt after a transport drops. */
 exports.RECONNECT_BASE_MS = 5_000;
 /** Upper bound on the reconnect backoff. */
@@ -266,6 +294,20 @@ exports.FORBIDDEN_REPROBE_MS = 15 * 60_000;
  * its own expiry, so a renewal never interrupts a stream.
  */
 exports.SESSION_EXPIRY_MARGIN_MS = 10 * 60_000;
+/**
+ * Wait before a renewal is tried again, when it failed and the current token
+ * still works.
+ *
+ * Several tries still fit into {@link SESSION_EXPIRY_MARGIN_MS}.
+ */
+exports.SESSION_RENEWAL_RETRY_MS = 2 * 60_000;
+/**
+ * First wait after a refused sign-in that can pass. It doubles with every
+ * refusal in a row, up to {@link SIGN_IN_REFUSED_MAX_MS}.
+ */
+exports.SIGN_IN_REFUSED_BASE_MS = 60_000;
+/** Longest wait between two sign-ins while they are refused. */
+exports.SIGN_IN_REFUSED_MAX_MS = 60 * 60_000;
 /**
  * Lifetime requested for each Nest token, and assumed when the response does
  * not state one.

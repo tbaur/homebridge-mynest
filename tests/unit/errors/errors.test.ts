@@ -23,10 +23,12 @@ import {
   ObserveStreamError,
   RateLimitError,
   SessionShapeError,
+  SignInRefusedError,
   TimeoutError,
   createApiError,
   isAbortError,
   isCircuitBreakerFailure,
+  isFatalTransportError,
   parseRetryAfterMs,
 } from '../../../src/errors'
 import { MAX_RETRY_AFTER_MS, MIN_RETRY_AFTER_MS } from '../../../src/settings'
@@ -37,6 +39,7 @@ describe('the error hierarchy', () => {
       new ConfigurationError('bad config'),
       new AuthenticationError('rejected'),
       new ForbiddenError('forbidden'),
+      new SignInRefusedError(),
       new SessionShapeError(['userid']),
       new NetworkError('unreachable'),
       new TimeoutError('too slow'),
@@ -73,6 +76,13 @@ describe('the error hierarchy', () => {
     expect(new ConfigurationError('bad config').isRetryable).toBe(false)
     expect(new SessionShapeError(['userid']).isRetryable).toBe(false)
     expect(new CircuitBreakerError(5_000).isRetryable).toBe(false)
+  })
+
+  it('stops the plugin only for what needs the user', () => {
+    expect(isFatalTransportError(new AuthenticationError('rejected'))).toBe(true)
+    expect(isFatalTransportError(new ConfigurationError('bad config'))).toBe(true)
+    expect(isFatalTransportError(new SignInRefusedError())).toBe(false)
+    expect(isFatalTransportError(new SessionShapeError(['userid']))).toBe(false)
   })
 
   it('CircuitBreakerError carries CIRCUIT_OPEN and retry timing', () => {

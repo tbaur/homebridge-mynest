@@ -71,6 +71,9 @@ export declare class GoogleAuth implements TokenSource {
      *
      * @throws {AuthenticationError} When Google rejects the cookies or Nest
      *   rejects the Google token. Signing in again would be refused too.
+     * @throws {SignInRefusedError} When Google answers HTTP 403, which can pass.
+     * @throws {ApiParseError} When an answer carries neither a token nor a
+     *   refusal. Signing in again can work.
      */
     mintToken(signal?: AbortSignal): Promise<NestToken>;
 }

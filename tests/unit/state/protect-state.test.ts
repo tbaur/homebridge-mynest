@@ -141,6 +141,16 @@ describe('resolveOccupancy', () => {
     })
   })
 
+  it('does not call a Protect Observe-only while REST has not listed the house', () => {
+    // An empty first answer from REST names no Protect at all. Reading that as
+    // "not in the REST list" removed every occupancy sensor in the house.
+    expect(resolveOccupancy({
+      topaz: undefined,
+      isLinePowered: true,
+      restAlarmFeedAvailable: false,
+    })).toEqual({ occupancySource: 'unavailable_rest_stale' })
+  })
+
   it('names the missing auto_away when REST is down and there is no verdict to keep', () => {
     expect(resolveOccupancy({
       topaz: { serial_number: 'X' },
@@ -205,6 +215,27 @@ describe('readProtectState', () => {
 
     expect(state.isOnline).toBe(true)
     expect(state.isLinePowered).toBe(true)
+  })
+
+  it('forgets that a Protect is online while Observe is down, but not that it is offline', () => {
+    // REST keeps the last clear of a Protect that lost its power, and does not
+    // say that it is old.
+    const read = (observe: ObserveState) => readProtectState({
+      state: observe,
+      resourceId: RESOURCE_ID,
+      topaz: wiredTopaz,
+      isFeedCurrent: { observe: false, rest: true },
+    }).isOnline
+    const offline = observeWithProtect()
+    offline.apply(decodeFrame(buildFrame([{
+      resourceId: RESOURCE_ID,
+      key: 'liveness',
+      typeName: 'weave.trait.heartbeat.LivenessTrait',
+      value: { status: 'LIVENESS_DEVICE_STATUS_UNREACHABLE' },
+    }])).traits)
+
+    expect(read(observeWithProtect())).toBeUndefined()
+    expect(read(offline)).toBe(false)
   })
 
   it('reports battery health from Observe when REST is absent', () => {

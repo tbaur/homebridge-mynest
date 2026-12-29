@@ -57,13 +57,22 @@ function toAlarmLevel(status) {
     }
     return 'emergency';
 }
-/** Whether the Observe stream says the device is reachable. */
-function readOnline(state, resourceId) {
+/**
+ * Whether the Observe stream says the device is reachable.
+ *
+ * An outage of that feed makes "online" unknown, but "offline" stays. REST does
+ * not say that a Protect is offline, so its last clear would otherwise pass for
+ * a current one. Alarms are not affected, because they show either way.
+ */
+function readOnline(state, resourceId, isFeedCurrent) {
     const status = (0, traits_1.readEnum)(state.trait(resourceId, 'liveness'), 'status');
     if (status === undefined) {
         return undefined;
     }
-    return status === 'LIVENESS_DEVICE_STATUS_ONLINE';
+    if (status !== 'LIVENESS_DEVICE_STATUS_ONLINE') {
+        return false;
+    }
+    return isFeedCurrent?.observe === false ? undefined : true;
 }
 /**
  * Millivolts as reported by REST, converted to volts.
@@ -117,12 +126,15 @@ function readLinePowered(state, resourceId, topaz) {
 function resolveOccupancy(options) {
     const { topaz, isLinePowered, restAlarmFeedAvailable = true } = options;
     if (!restAlarmFeedAvailable) {
+        // REST has not listed the house, or not completely, so a missing object
+        // does not mean that this Protect is Observe-only.
+        if (!topaz) {
+            return { occupancySource: 'unavailable_rest_stale' };
+        }
         // Keep last auto_away when we have it so the occupancy service is not torn
         // down for a Nest outage; the accessory marks the tile faulted/inactive.
         // Unknown power is not a veto: the boolean is already Nest's verdict.
-        if (topaz
-            && isLinePowered !== false
-            && typeof topaz.auto_away === 'boolean') {
+        if (isLinePowered !== false && typeof topaz.auto_away === 'boolean') {
             return {
                 isOccupied: !topaz.auto_away,
                 occupancySource: 'unavailable_rest_stale',
@@ -146,9 +158,14 @@ function resolveOccupancy(options) {
 }
 /** Build Protect state by merging what each transport reports. */
 function readProtectState(options) {
-    const { state, resourceId, topaz, restAlarmFeedAvailable = true } = options;
+    const { state, resourceId, topaz, restAlarmFeedAvailable = true, isFeedCurrent } = options;
     const isLinePowered = readLinePowered(state, resourceId, topaz);
     const isAlarmFeedStale = !restAlarmFeedAvailable && topaz !== undefined;
+    const { temperatureC, readingSource } = (0, traits_1.pickReading)({
+        observe: (0, traits_1.readTemperatureC)(state.trait(resourceId, 'temperature')),
+        rest: (0, traits_1.readPlausibleRestTemperature)(topaz?.current_temperature),
+        isFeedCurrent,
+    });
     return {
         // Missing numbers stay undefined. The accessory still publishes the sensor
         // and faults it, and does not write a clear. REST-known Protects keep last
@@ -158,21 +175,16 @@ function readProtectState(options) {
         isAlarmFeedStale: isAlarmFeedStale || undefined,
         isBatteryLow: readBatteryLow(state, resourceId, topaz),
         batteryVolts: toVolts((0, traits_1.readNumber)(topaz, 'battery_level')),
-        isOnline: readOnline(state, resourceId),
+        isOnline: readOnline(state, resourceId, isFeedCurrent),
         isLinePowered,
         ...resolveOccupancy({ topaz, isLinePowered, restAlarmFeedAvailable }),
-        temperatureC: (0, traits_1.readTemperatureC)(state.trait(resourceId, 'temperature'))
-            ?? readPlausibleRestTemperature(topaz?.current_temperature),
+        temperatureC,
+        temperatureSource: readingSource,
         humidity: (0, traits_1.readHumidity)(state.trait(resourceId, 'humidity')),
     };
 }
 function toVolts(millivolts) {
     return millivolts === undefined ? undefined : millivolts / MILLIVOLTS_PER_VOLT;
-}
-function readPlausibleRestTemperature(value) {
-    return typeof value === 'number' && Number.isFinite(value) && (0, traits_1.isPlausibleTemperature)(value)
-        ? value
-        : undefined;
 }
 /**
  * One debug line with the raw REST fields behind a Protect's summary.

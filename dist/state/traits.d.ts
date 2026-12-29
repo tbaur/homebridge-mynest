@@ -28,6 +28,7 @@ export declare function readString(source: unknown, ...path: readonly string[]):
  * heat" would hide the heating controls on a thermostat that has them.
  */
 export declare function readIntFlag(source: unknown, ...path: readonly string[]): boolean | undefined;
+import type { FeedCurrency, ReadingSource } from '../types/device';
 export declare function readIndirectFloat(source: unknown, ...path: readonly string[]): number | undefined;
 /**
  * Read a Nest temperature trait, in Celsius.
@@ -47,5 +48,21 @@ export declare function readHumidity(trait: unknown): number | undefined;
  * which throws rather than clamping.
  */
 export declare function isPlausibleTemperature(celsius: number): boolean;
+/**
+ * Choose between the two feeds' readings of one temperature.
+ *
+ * Observe wins, because it is the live push channel, unless only the REST
+ * reading is current.
+ */
+export declare function pickReading(options: {
+    observe: number | undefined;
+    rest: number | undefined;
+    isFeedCurrent?: FeedCurrency;
+}): {
+    temperatureC?: number;
+    readingSource?: ReadingSource;
+};
+/** A temperature from a REST bucket, when it is one a building can produce. */
+export declare function readPlausibleRestTemperature(value: unknown): number | undefined;
 /** An enum protobufjs rendered as its symbolic name. */
 export declare function readEnum(source: unknown, ...path: readonly string[]): string | undefined;

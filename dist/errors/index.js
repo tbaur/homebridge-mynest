@@ -8,9 +8,10 @@
  * @fileoverview Structured error hierarchy for predictable error handling.
  */
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.CircuitBreakerError = exports.ObserveStreamError = exports.ApiParseError = exports.ApiResponseError = exports.RateLimitError = exports.TimeoutError = exports.NetworkError = exports.SessionShapeError = exports.ForbiddenError = exports.AuthenticationError = exports.ConfigurationError = exports.NestError = void 0;
+exports.WriteReplacedError = exports.CircuitBreakerError = exports.ObserveStreamError = exports.ApiParseError = exports.ApiResponseError = exports.RateLimitError = exports.TimeoutError = exports.NetworkError = exports.SessionShapeError = exports.SignInRefusedError = exports.ForbiddenError = exports.AuthenticationError = exports.ConfigurationError = exports.NestError = void 0;
 exports.isSessionTokenRejection = isSessionTokenRejection;
 exports.isFatalTransportError = isFatalTransportError;
+exports.isTemporaryRefusal = isTemporaryRefusal;
 exports.isCircuitBreakerFailure = isCircuitBreakerFailure;
 exports.parseRetryAfterMs = parseRetryAfterMs;
 exports.createApiError = createApiError;
@@ -97,10 +98,27 @@ class ForbiddenError extends NestError {
 }
 exports.ForbiddenError = ForbiddenError;
 /**
+ * Google answered the sign-in with HTTP 403.
+ *
+ * Google names a signed-out cookie, and answers a bad request with 400 or 401.
+ * A 403 can be a block that clears on its own. `SignInRefusals` spaces the next
+ * tries, so it is not retried within a request.
+ */
+class SignInRefusedError extends NestError {
+    code = 'SIGN_IN_REFUSED';
+    isRetryable = false;
+    httpStatus = 403;
+    constructor() {
+        super('Google refused the sign-in for now (HTTP 403). If this lasts, copy a new Issue Token URL and Cookies as described in docs/AUTH.md, then restart Homebridge.');
+    }
+}
+exports.SignInRefusedError = SignInRefusedError;
+/**
  * The session JSON was accepted but did not carry what the plugin needs.
  *
- * Distinguished from an authentication failure because the remedy is a plugin
- * update, not a new sign-in: it means Nest changed the shape of the response.
+ * Distinguished from an authentication failure because new cookies do not help.
+ * One bad answer passes. If Nest changed the shape of the response, the remedy
+ * is a plugin update. `SignInRefusals` spaces the next tries.
  */
 class SessionShapeError extends NestError {
     code = 'SESSION_SHAPE_ERROR';
@@ -196,16 +214,32 @@ class CircuitBreakerError extends NestError {
 }
 exports.CircuitBreakerError = CircuitBreakerError;
 /**
- * Whether a failure cannot clear without user action or a plugin update.
+ * A thermostat write was dropped because a newer one took its place.
  *
- * A rejected credential, a config problem, or a session this plugin cannot
- * use. Everything else (DNS, TLS, timeouts, 5xx, 403, an open breaker) is
- * transient, and the loops recover from it.
+ * Not retryable: sending it now would undo the newer change.
+ */
+class WriteReplacedError extends NestError {
+    code = 'WRITE_REPLACED';
+    isRetryable = false;
+    constructor() {
+        super('replaced by a newer change');
+    }
+}
+exports.WriteReplacedError = WriteReplacedError;
+/**
+ * Whether a failure cannot clear without user action.
+ *
+ * A rejected credential or a config problem. Everything else (DNS, TLS,
+ * timeouts, 5xx, 403, an open breaker, a session answer this plugin cannot use)
+ * can pass, and the loops recover from it.
  */
 function isFatalTransportError(error) {
     return error instanceof AuthenticationError
-        || error instanceof ConfigurationError
-        || error instanceof SessionShapeError;
+        || error instanceof ConfigurationError;
+}
+/** Whether a sign-in was refused in a way that can pass, see `SignInRefusals`. */
+function isTemporaryRefusal(error) {
+    return error instanceof SignInRefusedError || error instanceof SessionShapeError;
 }
 /**
  * Whether a failure should count toward opening a Nest transport breaker.

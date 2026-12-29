@@ -28,6 +28,7 @@ import {
   ForbiddenError,
   NetworkError,
   SessionShapeError,
+  SignInRefusedError,
 } from '../../src/errors'
 import {
   OBSERVE_SNAPSHOT_ABANDON_MS,
@@ -67,6 +68,7 @@ const DEFAULT_STATUS: TransportStatus = {
   lastObserveFrameAgeSec: null,
   lastRestSuccessAgeSec: 0,
   isRestAlarmFeedAvailable: true,
+  isRestDataCurrent: true,
   isDecodeDegraded: false,
   circuitBreaker: {
     rest: {
@@ -119,7 +121,8 @@ jest.mock('../../src/api/transport', () => {
           lastObserveFrameAgeSec: null,
           lastRestSuccessAgeSec: 0,
           isRestAlarmFeedAvailable: true,
-  isDecodeDegraded: false,
+          isRestDataCurrent: true,
+          isDecodeDegraded: false,
           circuitBreaker: {
             rest: { ...closedBreaker },
             observe: { ...closedBreaker },
@@ -137,7 +140,7 @@ jest.mock('../../src/api/transport', () => {
           options.onBuckets(restBuckets)
         }),
         stop: jest.fn(),
-        updateThermostatSettings: jest.fn(async () => undefined),
+        updateThermostatSettings: jest.fn(async (build: () => unknown) => build()),
         updateEcoMode: jest.fn(async () => undefined),
       }
       Object.defineProperty(this, 'status', {
@@ -153,8 +156,12 @@ jest.mock('../../src/api/transport', () => {
       harness.stop()
     }
 
-    updateThermostatSettings(write: unknown): Promise<void> {
-      return harness.updateThermostatSettings(write)
+    isObserveCurrent(): boolean {
+      return true
+    }
+
+    updateThermostatSettings(build: () => unknown): Promise<unknown> {
+      return harness.updateThermostatSettings(build)
     }
 
     updateEcoMode(resourceId: string, ecoOn: boolean): Promise<void> {
@@ -311,32 +318,51 @@ describe('MyNestPlatform', () => {
     expect(log.infos.filter((line) => line === 'Thermostat control enabled')).toHaveLength(1)
   })
 
-  it('does not call Nest when thermostat control is off', async () => {
-    const platform = await launch({ allowThermostatControl: false })
-    const write = await platform.applyThermostatWrite(
-      THERMOSTAT_ID,
-      { mode: 'heat', targetTemperatureC: 21, targetTemperatureLowC: 21, targetTemperatureHighC: 26 },
-      { targetTemperatureC: 22 },
-    )
+  describe('a change on one thermostat', () => {
+    async function launchThermostat(allowThermostatControl: boolean) {
+      const platform = await launch({ allowThermostatControl })
+      harness.options.onTraits(thermostatTraits())
+      setTransportStatus({ observeFrames: 1, restCycles: 1, knownObjects: 1 })
+      flushSync()
+      const accessory = api.registered.find((candidate) => (
+        (candidate.context as { deviceId?: string }).deviceId === THERMOSTAT_ID
+      ))!
+      const { TargetTemperature, On } = api.hap.Characteristic
+      return {
+        platform,
+        target: accessory.getService(api.hap.Service.Thermostat)!.getCharacteristic(TargetTemperature),
+        eco: accessory.getService(api.hap.Service.Switch)!.getCharacteristic(On),
+      }
+    }
 
-    expect(write).toBeNull()
-    expect(harness.updateThermostatSettings).not.toHaveBeenCalled()
-  })
+    it('does not reach Nest when thermostat control is off', async () => {
+      const { platform, target, eco } = await launchThermostat(false)
+      const outcomes = Promise.allSettled([target.handleSetRequest(22), eco.handleSetRequest(true)])
+      await jest.advanceTimersByTimeAsync(1)
 
-  it('sends BatchUpdateState when thermostat control is on', async () => {
-    const platform = await launch({ allowThermostatControl: true })
-    const write = await platform.applyThermostatWrite(
-      THERMOSTAT_ID,
-      { mode: 'heat', targetTemperatureC: 21, targetTemperatureLowC: 21, targetTemperatureHighC: 26 },
-      { targetTemperatureC: 22 },
-    )
+      expect((await outcomes).map((outcome) => outcome.status)).toEqual(['rejected', 'rejected'])
+      await expect(platform.applyGlobalEcoWrite(true)).resolves.toBe(false)
+      expect(harness.updateThermostatSettings).not.toHaveBeenCalled()
+      expect(harness.updateEcoMode).not.toHaveBeenCalled()
+    })
 
-    expect(write).toEqual(expect.objectContaining({
-      resourceId: `DEVICE_${THERMOSTAT_ID}`,
-      mode: 'heat',
-      targetTemperatureHeatC: 22,
-    }))
-    expect(harness.updateThermostatSettings).toHaveBeenCalledWith(write)
+    it('goes out through BatchUpdateState when it is on', async () => {
+      const { target, eco } = await launchThermostat(true)
+      const change = target.handleSetRequest(22)
+      await jest.advanceTimersByTimeAsync(1)
+      await change
+
+      await expect(harness.updateThermostatSettings.mock.results[0]?.value).resolves.toMatchObject({
+        resourceId: `DEVICE_${THERMOSTAT_ID}`,
+        mode: 'heat',
+        targetTemperatureHeatC: 22,
+      })
+
+      const on = eco.handleSetRequest(true)
+      await jest.advanceTimersByTimeAsync(1)
+      await on
+      expect(harness.updateEcoMode).toHaveBeenCalledWith(`DEVICE_${THERMOSTAT_ID}`, true)
+    })
   })
 
   it('publishes a global Eco switch when enabled', async () => {
@@ -368,23 +394,10 @@ describe('MyNestPlatform', () => {
     })
     flushSync()
 
-    const sent = await platform.applyGlobalEcoWrite(true)
-    expect(sent).toBe(true)
+    const sent = platform.applyGlobalEcoWrite(true)
+    await jest.advanceTimersByTimeAsync(1)
+    expect(await sent).toBe(true)
     expect(harness.updateEcoMode).toHaveBeenCalledWith(`DEVICE_${THERMOSTAT_ID}`, true)
-  })
-
-  it('writes Eco to one thermostat when control is enabled', async () => {
-    const platform = await launch({ allowThermostatControl: true })
-
-    await expect(platform.applyEcoWrite(THERMOSTAT_ID, true)).resolves.toBe(true)
-    expect(harness.updateEcoMode).toHaveBeenCalledWith(`DEVICE_${THERMOSTAT_ID}`, true)
-  })
-
-  it('does not write Eco when control is disabled', async () => {
-    const platform = await launch({ allowThermostatControl: false })
-
-    await expect(platform.applyEcoWrite(THERMOSTAT_ID, true)).resolves.toBe(false)
-    expect(harness.updateEcoMode).not.toHaveBeenCalled()
   })
 
   it('survives a cached accessory restored without a context', async () => {
@@ -407,7 +420,9 @@ describe('MyNestPlatform', () => {
     setTransportStatus({ observeFrames: 1, restCycles: 1, knownObjects: 1 })
     flushSync()
 
-    await expect(platform.applyGlobalEcoWrite(true)).resolves.toBe(true)
+    const sent = platform.applyGlobalEcoWrite(true)
+    await jest.advanceTimersByTimeAsync(1)
+    await expect(sent).resolves.toBe(true)
     expect(harness.updateEcoMode).toHaveBeenCalledWith(`DEVICE_${THERMOSTAT_ID}`, true)
   })
 
@@ -434,10 +449,9 @@ describe('MyNestPlatform', () => {
     })
     flushSync()
 
-    const sent = await platform.applyGlobalEcoWrite(true)
-    expect(sent).toBe(false)
+    // Resolving here told HomeKit that Eco was on for the whole house.
+    await expect(platform.applyGlobalEcoWrite(true)).rejects.toThrow(/no thermostats/)
     expect(harness.updateEcoMode).not.toHaveBeenCalled()
-    expect(log.warns.join('\n')).toMatch(/no thermostats/)
   })
 
   it('refuses a global Eco write when any thermostat fails', async () => {
@@ -461,9 +475,13 @@ describe('MyNestPlatform', () => {
       .mockResolvedValueOnce(undefined)
       .mockRejectedValueOnce(new Error('Nest 503'))
 
-    await expect(platform.applyGlobalEcoWrite(true)).rejects.toThrow(/1 of 2/)
+    const refused = expect(platform.applyGlobalEcoWrite(true)).rejects.toThrow(/1 of 2/)
+    await jest.advanceTimersByTimeAsync(1)
+    await refused
     const warns = log.warns.join('\n')
-    expect(warns).toMatch(/THERM0002/)
+    // Named as the user knows it. The hardware id stays out of the warning.
+    expect(warns).toMatch(/Test Thermostat failed: Nest 503/)
+    expect(warns).not.toMatch(/THERM0002/)
     expect(warns).not.toMatch(/HomeKit left unchanged/)
   })
 
@@ -1059,12 +1077,16 @@ describe('MyNestPlatform', () => {
     expect(listed.value).toBe(api.hap.Characteristic.SmokeDetected.SMOKE_DETECTED)
   })
 
-  it('does not tell the operator to paste a token when the session shape changed', async () => {
-    pendingStartFailures.push(new SessionShapeError(['userid']))
+  it.each([
+    ['Google refused the sign-in for now', () => new SignInRefusedError()],
+    ['a session answer was not usable', () => new SessionShapeError(['userid'])],
+  ])('starts later when %s', async (_label, makeError) => {
+    pendingStartFailures.push(makeError())
     await launch()
+    await jest.advanceTimersByTimeAsync(60_000)
 
-    expect(log.errors.join('\n')).toMatch(/session format/)
-    expect(log.errors.join('\n')).not.toMatch(/sign-in was rejected/)
+    expect(log.infos.join('\n')).toContain('Connected to Nest')
+    expect(log.errors).toEqual([])
   })
 
   it('keeps cached accessories when configuration is unusable', async () => {
@@ -1267,6 +1289,8 @@ describe('MyNestPlatform', () => {
 
     it.each([
       ['HTTP 403', () => new ForbiddenError('HTTP 403')],
+      ['HTTP 403 from Google', () => new SignInRefusedError()],
+      ['a session answer that is not usable', () => new SessionShapeError(['userid'])],
       ['HTTP 499', () => new ApiResponseError(499, 'HTTP 499')],
       ['a network error', () => new NetworkError('Could not reach Nest')],
     ])('pages alarm-feed-stale when startup keeps failing with %s', async (_label, makeError) => {

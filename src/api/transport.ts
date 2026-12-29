@@ -16,6 +16,7 @@
 import {
   APP_LAUNCH_BUCKET_TYPES,
   BATCH_UPDATE_MAX_ATTEMPTS,
+  FEED_LOSS_GRACE_MS,
   FORBIDDEN_FATAL_THRESHOLD,
   FORBIDDEN_REPROBE_MS,
   FRAME_DECODE_FAILURE_RATIO,
@@ -28,8 +29,10 @@ import {
   RECONNECT_BASE_MS,
   REDISCOVERY_INTERVAL_MS,
   REST_PROOF_OF_LIFE_MS,
+  REST_RESPONSE_STALE_MS,
   SESSION_EXPIRY_MARGIN_MS,
   SESSION_REJECT_GRACE_MS,
+  SESSION_RENEWAL_RETRY_MS,
   STATUS_HEARTBEAT_MS,
   type NestEndpoints,
 } from '../settings'
@@ -44,6 +47,7 @@ import {
   TimeoutError,
   isCircuitBreakerFailure,
   isFatalTransportError,
+  isTemporaryRefusal,
 } from '../errors'
 import type { BucketMap, NestSession } from '../types/nest'
 import type { TraitUpdate } from './protobuf'
@@ -65,6 +69,8 @@ import {
   type CircuitBreakerStatus,
 } from './circuit-breaker'
 import { AlarmFeedClock, type RestRefresh } from './alarm-feed'
+import { ObserveFeedClock } from './observe-feed'
+import { SignInRefusals } from './sign-in-refusals'
 import type { Logger } from '../utils/logger'
 import { OBSERVE_DEVICE_PREFIX } from '../state/classify'
 import { computeBackoffMs, sleep, withRetry } from '../utils/retry'
@@ -105,6 +111,14 @@ export interface NestTransportOptions {
    */
   onRestAlarmFeedChange?: (available: boolean) => void
   /**
+   * Called when readings of some device stop being current, or are again.
+   *
+   * A device that both feeds report is read from the one that is up, and the
+   * platform makes that choice when it syncs. On a quiet house nothing else
+   * causes a sync at that moment.
+   */
+  onReadingCurrencyChange?: () => void
+  /**
    * Optional metrics hooks for the opt-in diagnostics collector.
    * All callbacks are fire-and-forget; failures must not reach the loops.
    */
@@ -124,6 +138,8 @@ export interface NestTransportOptions {
   statusHeartbeatMs?: number
   observeSilenceCheckMs?: number
   forbiddenReprobeMs?: number
+  /** Shared by every transport that the platform makes. Defaults to a fresh one. */
+  signInRefusals?: SignInRefusals
   /** Injected REST subscribe breaker (tests); defaults to a fresh instance. */
   restCircuitBreaker?: CircuitBreaker
   /** Injected `app_launch` breaker (tests); defaults to a fresh instance. */
@@ -153,8 +169,8 @@ export interface TransportStatus {
   readonly observeFrames: number
   readonly restCycles: number
   readonly knownObjects: number
-  readonly observeState: 'connected' | 'connecting' | 'stopped' | 'forbidden_dead'
-  readonly restState: 'running' | 'stopped' | 'forbidden_dead'
+  readonly observeState: 'connected' | 'connecting' | 'stopped' | 'forbidden_dead' | 'sign_in_refused'
+  readonly restState: 'running' | 'stopped' | 'forbidden_dead' | 'sign_in_refused'
   readonly lastObserveFrameAgeSec: number | null
   /**
    * Seconds since the last REST refresh. An unanswered subscribe idle counts.
@@ -167,6 +183,12 @@ export interface TransportStatus {
    * published and are marked inactive and faulted when this is false.
    */
   readonly isRestAlarmFeedAvailable: boolean
+  /**
+   * Whether readings other than Protect alarms that came from REST may be shown
+   * as current. Looser than {@link isRestAlarmFeedAvailable}: an alarm that may
+   * be stale is marked at once, a temperature is not worth a flapping tile.
+   */
+  readonly isRestDataCurrent: boolean
   /**
    * True while most recent Observe frames fail to decode.
    *
@@ -202,6 +224,7 @@ export class NestTransport {
   /** Refusals of a sign-in itself, which are final rather than a reason to renew. */
   readonly #signInFailures = new WeakSet<AuthenticationError>()
   readonly #requestSessions = new WeakMap<object, NestSession>()
+  readonly #refusals: SignInRefusals
   #isStopped = false
   /** Consecutive failures per transport, for log escalation. */
   #observeFailureStreak = 0
@@ -237,6 +260,11 @@ export class NestTransport {
   /** True once the subscribe loop has started, so its exit can be told apart from startup. */
   #hasRestLoopStarted = false
   readonly #alarmFeed = new AlarmFeedClock()
+  readonly #observeFeed = new ObserveFeedClock()
+  /** Fires when readings from either feed stop being current. */
+  #readingsExpiryTimer: NodeJS.Timeout | null = null
+  /** A renewal that failed while the token still works is not tried again before this. */
+  #nextRenewalAt = 0
   #wasRestAlarmFeedAvailable = false
   /** True after this process has logged that the alarm feed went unavailable. */
   #announcedAlarmFeedDown = false
@@ -244,6 +272,7 @@ export class NestTransport {
 
   constructor(options: NestTransportOptions) {
     this.#options = options
+    this.#refusals = options.signInRefusals ?? new SignInRefusals()
     this.#restBreaker = options.restCircuitBreaker ?? new CircuitBreaker()
     this.#appLaunchBreaker = options.appLaunchCircuitBreaker ?? new CircuitBreaker()
     this.#observeBreaker = options.observeCircuitBreaker ?? new CircuitBreaker()
@@ -296,12 +325,21 @@ export class NestTransport {
       lastObserveFrameAgeSec,
       lastRestSuccessAgeSec,
       isRestAlarmFeedAvailable: this.#computeRestAlarmFeedAvailable(),
+      isRestDataCurrent: this.#isRestDataCurrent(),
       isDecodeDegraded: this.#isDecodeDegraded,
       circuitBreaker: {
         rest: this.#restBreaker.getStatus(),
         observe: this.#observeBreaker.getStatus(),
       },
     }
+  }
+
+  /**
+   * Whether what Observe has said about a device may be shown as current.
+   * Decided by {@link ObserveFeedClock}.
+   */
+  isObserveCurrent(resourceId: string): boolean {
+    return !this.#isStopped && this.#observeFeed.isCurrent(resourceId, Date.now())
   }
 
   /** Whether cached REST topaz may still be treated as a live Protect alarm feed. */
@@ -314,9 +352,47 @@ export class NestTransport {
     })
   }
 
+  /** The first instant at which REST readings are not current. `null` before Nest has answered. */
+  #restReadingsExpireAt(): number | null {
+    const { lastAnsweredAt } = this.#alarmFeed
+    return lastAnsweredAt === null
+      ? null
+      : lastAnsweredAt + REST_RESPONSE_STALE_MS + FEED_LOSS_GRACE_MS + 1
+  }
+
+  #isRestDataCurrent(): boolean {
+    const expiresAt = this.#restReadingsExpireAt()
+    return !this.#isStopped && expiresAt !== null && Date.now() < expiresAt
+  }
+
+  /** Report the next moment at which readings from either feed stop being current. */
+  #armReadingsExpiryTimer(): void {
+    this.#clearReadingsExpiryTimer()
+    const now = Date.now()
+    const expiries = [this.#observeFeed.nextExpiryAt(now), this.#restReadingsExpireAt()]
+      .filter((expiresAt): expiresAt is number => expiresAt !== null && expiresAt > now)
+    if (this.#isStopped || expiries.length === 0) {
+      return
+    }
+    this.#readingsExpiryTimer = setTimeout(() => {
+      this.#readingsExpiryTimer = null
+      this.#options.onReadingCurrencyChange?.()
+      this.#armReadingsExpiryTimer()
+    }, Math.min(...expiries) - now)
+    this.#readingsExpiryTimer.unref?.()
+  }
+
+  #clearReadingsExpiryTimer(): void {
+    if (this.#readingsExpiryTimer) {
+      clearTimeout(this.#readingsExpiryTimer)
+      this.#readingsExpiryTimer = null
+    }
+  }
+
   /** Record a REST read that refreshes Protect alarm state. */
   #recordRestRefresh(refresh: RestRefresh): void {
     this.#alarmFeed.record(refresh, Date.now())
+    this.#armReadingsExpiryTimer()
     this.#armRestAlarmFeedStaleTimer()
     this.#emitRestAlarmFeedAvailability()
   }
@@ -381,7 +457,7 @@ export class NestTransport {
     if (this.#observeSessionOpen && this.#observeFrames > 0) {
       return 'connected'
     }
-    return 'connecting'
+    return this.#isSignInRefused() ? 'sign_in_refused' : 'connecting'
   }
 
   #restState(): TransportStatus['restState'] {
@@ -391,7 +467,12 @@ export class NestTransport {
     if (this.#isStopped || !this.#restLoopRunning) {
       return 'stopped'
     }
-    return 'running'
+    return this.#isSignInRefused() ? 'sign_in_refused' : 'running'
+  }
+
+  /** Whether both loops are waiting for a sign-in that is refused for now. */
+  #isSignInRefused(): boolean {
+    return this.#refusals.last !== null && this.#unexpiredSession() === null
   }
 
   /**
@@ -402,9 +483,10 @@ export class NestTransport {
    * pushed as an update rather than being waited for. Blocking on it would
    * delay every REST-visible device behind the slower transport.
    *
-   * @throws {AuthenticationError} When the sign-in is rejected.
-   * @throws {SessionShapeError} When the session is one this plugin cannot use.
-   *   Nothing can proceed without a session, so both are surfaced rather than retried.
+   * @throws {AuthenticationError} When the sign-in is rejected. Nothing can
+   *   proceed without a session, so this is surfaced rather than retried.
+   * @throws {SignInRefusedError | SessionShapeError} When it is refused in a way
+   *   that can pass.
    */
   async start(): Promise<void> {
     this.#session = await this.#openSession()
@@ -430,28 +512,58 @@ export class NestTransport {
    * Observe-only thermostats have no REST `/v5/put` path; this is the write
    * Nest's own web app uses. Callers should already have gated on
    * `allowThermostatControl`.
+   *
+   * Writes to one thermostat have to come one at a time, see
+   * {@link ThermostatQueue}. Two that overlap can land in either order.
+   *
+   * @param build Makes the write from what Nest reports now. Called for every
+   *   attempt, because one can come half a minute after the last, and someone can
+   *   switch the thermostat off in between.
+   * @param retries Ends the retries. A request that is out is left to finish.
+   * @returns The write that Nest accepted.
    */
-  async updateThermostatSettings(write: ThermostatSetpointWrite): Promise<void> {
+  async updateThermostatSettings(
+    build: () => ThermostatSetpointWrite,
+    retries: AbortSignal,
+    maxAttempts?: number,
+  ): Promise<ThermostatSetpointWrite> {
+    let write = build()
     await this.#postBatchUpdate(
-      encodeTargetTemperatureBatchUpdate(write),
+      () => {
+        write = build()
+        return encodeTargetTemperatureBatchUpdate(write)
+      },
       'cannot write thermostat settings',
+      retries,
+      maxAttempts,
     )
+    return write
   }
 
   /** Push Eco on/off through BatchUpdateState for one thermostat. */
-  async updateEcoMode(resourceId: string, ecoOn: boolean): Promise<void> {
+  async updateEcoMode(resourceId: string, ecoOn: boolean, retries: AbortSignal, maxAttempts?: number): Promise<void> {
     await this.#postBatchUpdate(
-      encodeEcoModeBatchUpdate(resourceId, ecoOn),
+      () => encodeEcoModeBatchUpdate(resourceId, ecoOn),
       'cannot write thermostat Eco mode',
+      retries,
+      maxAttempts,
     )
   }
 
-  async #postBatchUpdate(body: Buffer, stoppedMessage: string): Promise<void> {
+  /** @param encode Makes the body. Called for every attempt. */
+  async #postBatchUpdate(
+    encode: () => Buffer,
+    stoppedMessage: string,
+    retries: AbortSignal,
+    maxAttempts = BATCH_UPDATE_MAX_ATTEMPTS,
+  ): Promise<void> {
     if (this.#isStopped) {
       throw new ConfigurationError(`Nest transport is stopped; ${stoppedMessage}`)
     }
 
-    const session = await this.#ensureSession()
+    // The loops renew the session ahead of time. A write does not start that
+    // while the current token still works.
+    const session = this.#unexpiredSession() ?? await this.#ensureSession()
     const started = Date.now()
 
     try {
@@ -460,16 +572,20 @@ export class NestTransport {
       // is safe — and without a retry a single dropped packet silently reverts
       // the user's thermostat change.
       await withRetry(
-        () => postBatchUpdateState({
-          session,
-          endpoints: this.#options.endpoints,
-          body,
-          signal: this.#abort.signal,
-          fetchImpl: this.#options.fetchImpl,
-        }),
+        () => {
+          // A sign-in or a wait can have come before this attempt.
+          retries.throwIfAborted()
+          return postBatchUpdateState({
+            session,
+            endpoints: this.#options.endpoints,
+            body: encode(),
+            signal: this.#abort.signal,
+            fetchImpl: this.#options.fetchImpl,
+          })
+        },
         {
-          maxAttempts: BATCH_UPDATE_MAX_ATTEMPTS,
-          signal: this.#abort.signal,
+          maxAttempts,
+          signal: AbortSignal.any([this.#abort.signal, retries]),
           isRetryable: (error) => error instanceof NetworkError || error instanceof TimeoutError,
           onRetry: (attempt, delayMs, error) => {
             this.#options.metrics?.retry?.()
@@ -482,7 +598,10 @@ export class NestTransport {
       this.#options.metrics?.apiRequest?.(Date.now() - started, true, { networked: true })
       // Success is logged by the accessory with the HomeKit display name.
     } catch (error) {
-      this.#options.metrics?.apiRequest?.(Date.now() - started, false, { networked: true })
+      // One that got no attempt says nothing about Nest.
+      if (error !== retries.reason) {
+        this.#options.metrics?.apiRequest?.(Date.now() - started, false, { networked: true })
+      }
       // The next write or loop cycle signs in again instead of reusing a
       // session Nest has refused.
       if (error instanceof AuthenticationError && this.#session === session && !this.#isSessionYoung(session)) {
@@ -517,6 +636,7 @@ export class NestTransport {
       this.#observeStartupWarnTimer = null
     }
     this.#clearRestAlarmFeedStaleTimer()
+    this.#clearReadingsExpiryTimer()
     for (const timer of this.#loopRestartTimers.values()) {
       clearTimeout(timer)
     }
@@ -548,6 +668,10 @@ export class NestTransport {
           },
         },
       )
+      if (this.#refusals.last) {
+        this.#refusals.clear()
+        this.#options.log.info('Sign-in works again')
+      }
       this.#options.metrics?.sessionLogin?.()
       this.#options.metrics?.apiRequest?.(Date.now() - startedAt, true)
       return session
@@ -555,6 +679,10 @@ export class NestTransport {
       this.#options.metrics?.apiRequest?.(Date.now() - startedAt, false)
       if (error instanceof AuthenticationError) {
         this.#signInFailures.add(error)
+      }
+      if (isTemporaryRefusal(error)) {
+        const isNew = this.#refusals.note(error, Date.now())
+        this.#options.log[isNew ? 'error' : 'debug'](`${error.message} The plugin keeps trying, at most an hour apart.`)
       }
       throw error
     }
@@ -569,10 +697,23 @@ export class NestTransport {
    * that arrives during an in-flight open would otherwise start its own, with
    * up to `MAX_REQUEST_ATTEMPTS` retries behind it. A five-thermostat
    * global Eco press against a stale session was fifteen session opens.
+   *
+   * Renewal starts well before the token expires, and nobody waits for it while
+   * the current token works. A sign-in that hangs would otherwise hold up the
+   * long poll that carries alarms. A renewal that fails for a reason that can
+   * pass is tried again later. A refused one stops the plugin.
    */
   async #ensureSession(): Promise<NestSession> {
     if (this.#session && !this.#isSessionStale(this.#session)) {
       return this.#session
+    }
+    const current = this.#unexpiredSession()
+    const refusal = this.#refusals.last
+    if (refusal && Date.now() < refusal.retryAt) {
+      if (current === null) {
+        throw refusal.error
+      }
+      return current
     }
 
     this.#sessionRefresh ??= (async () => {
@@ -581,23 +722,49 @@ export class NestTransport {
         const session = await this.#openSession()
         this.#session = session
         return session
+      } catch (error) {
+        const usable = this.#unexpiredSession()
+        if (usable === null || this.#isStopped || isFatalTransportError(error)) {
+          throw error
+        }
+        if (!isTemporaryRefusal(error)) {
+          this.#nextRenewalAt = Date.now() + SESSION_RENEWAL_RETRY_MS
+          this.#options.log.warn(`Could not renew the Nest session, using the current one: ${sanitizeError(error)}`)
+        }
+        return usable
       } finally {
         this.#sessionRefresh = null
       }
     })()
 
-    return this.#sessionRefresh
+    if (current === null) {
+      return this.#sessionRefresh
+    }
+    // Any other failure is reported by the caller that finds no session left.
+    this.#sessionRefresh.catch((error: unknown) => {
+      if (!this.#isStopped && isFatalTransportError(error)) {
+        this.#options.onFatal(error as Error)
+      }
+    })
+    return current
+  }
+
+  #unexpiredSession(): NestSession | null {
+    return this.#session && Date.now() < this.#session.expiresAt ? this.#session : null
   }
 
   /**
    * Whether a session's token is within the renewal margin of its expiry.
    *
    * The margin is capped at half the token's lifetime, so a token issued with
-   * less than the full margin left is still used before it is renewed.
+   * less than the full margin left is still used before it is renewed. After a
+   * renewal has failed, the next one waits a little, so a failing sign-in is not
+   * tried on every REST cycle.
    */
   #isSessionStale(session: NestSession): boolean {
     const margin = Math.min(SESSION_EXPIRY_MARGIN_MS, (session.expiresAt - session.openedAt) / 2)
-    return Date.now() >= session.expiresAt - margin
+    const renewAt = Math.max(session.expiresAt - margin, this.#nextRenewalAt)
+    return Date.now() >= Math.min(renewAt, session.expiresAt)
   }
 
   /** Remember which session a failed request was sent with. */
@@ -782,7 +949,7 @@ export class NestTransport {
           { isFailure: isCircuitBreakerFailure },
         )
 
-        this.#observeSessionOpen = false
+        this.#noteObserveSessionEnd()
 
         if (result.reason === 'aborted') {
           return
@@ -806,7 +973,7 @@ export class NestTransport {
           `Observe stream ended (${result.reason}) after ${result.frameCount} frame(s) in ${Math.round(result.durationMs / 1000)}s${detail}`,
         )
       } catch (error) {
-        this.#observeSessionOpen = false
+        this.#noteObserveSessionEnd()
         if (this.#isStopped) {
           return
         }
@@ -835,6 +1002,12 @@ export class NestTransport {
         return
       }
     }
+  }
+
+  #noteObserveSessionEnd(): void {
+    this.#observeSessionOpen = false
+    this.#observeFeed.noteSessionEnd(Date.now())
+    this.#armReadingsExpiryTimer()
   }
 
   /**
@@ -919,12 +1092,21 @@ export class NestTransport {
 
     // Observe sends device traits only on change, so a quiet house can go a
     // long time without one. This counts them only to judge a session productive.
-    if (traits.some((trait) => trait.resourceId.startsWith(OBSERVE_DEVICE_PREFIX))) {
+    const deviceTraits = traits.filter((trait) => trait.resourceId.startsWith(OBSERVE_DEVICE_PREFIX))
+    if (deviceTraits.length > 0) {
       this.#decodedDeviceTraitsThisSession++
     }
+    const lapsed = deviceTraits.filter((trait) => !this.isObserveCurrent(trait.resourceId))
+    for (const trait of deviceTraits) {
+      this.#observeFeed.noteDeviceData(trait.resourceId, trait.key)
+    }
+    const isDeviceBack = lapsed.some((trait) => this.isObserveCurrent(trait.resourceId))
 
     if (traits.length > 0) {
       this.#options.onTraits(traits)
+    }
+    if (isDeviceBack) {
+      this.#options.onReadingCurrencyChange?.()
     }
   }
 
@@ -1064,7 +1246,7 @@ export class NestTransport {
    *
    * HTTP 403 counters are per-transport. A 403 does not mean the token is
    * revoked, on one transport or on both. Each transport probes again after
-   * its cooldown. HTTP 401 and a session this plugin cannot use are the stop.
+   * its cooldown. HTTP 401 is the stop.
    *
    * @returns `false` when the loop must stop, having already reported why.
    */
@@ -1091,6 +1273,11 @@ export class NestTransport {
     // Nest HTTP failure — the transport simply waits out the breaker.
     if (error instanceof CircuitBreakerError) {
       this.#options.log.debug(`${context}: ${sanitizeError(error)}`)
+      return true
+    }
+
+    // Already logged, once, where it was noted.
+    if (isTemporaryRefusal(error)) {
       return true
     }
 
@@ -1208,6 +1395,12 @@ export class NestTransport {
     // Honour the breaker's cooldown so loops do not spin while open.
     if (error instanceof CircuitBreakerError) {
       await sleep(error.retryAfterMs || RECONNECT_BASE_MS, this.#abort.signal)
+      return !this.#isStopped
+    }
+
+    const refusal = this.#refusals.last
+    if (refusal && isTemporaryRefusal(error)) {
+      await sleep(Math.max(refusal.retryAt - Date.now(), RECONNECT_BASE_MS), this.#abort.signal)
       return !this.#isStopped
     }
 

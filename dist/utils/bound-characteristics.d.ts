@@ -25,8 +25,12 @@ import type { Characteristic, CharacteristicValue, Service, WithUUID } from 'hom
 import type { Logger } from './logger';
 /** Computes a characteristic's current value from device state. */
 export type CharacteristicReader = () => CharacteristicValue | null | undefined;
-/** Applies a HomeKit-originated write to the device. */
-export type CharacteristicWriter = (value: CharacteristicValue) => Promise<void>;
+/**
+ * Applies a HomeKit-originated write to the device.
+ *
+ * @param phone Tells the phones apart. It is HAP's connection.
+ */
+export type CharacteristicWriter = (value: CharacteristicValue, phone: unknown) => Promise<void>;
 type CharacteristicType = WithUUID<new () => Characteristic>;
 /**
  * Holds every characteristic an accessory publishes, with how to read it.
@@ -55,11 +59,17 @@ export declare class CharacteristicBinder {
     bind(service: Service, type: CharacteristicType, read: CharacteristicReader, options?: {
         write?: CharacteristicWriter;
         /**
-         * Throws when the reader has no value. The accessory list turns a throw
-         * into the characteristic default, so smoke and CO must not use this.
-         * They return null, and HAP keeps the cached value.
+         * Throws when the reader has no value, or when {@link isCurrent} says that
+         * its value is not current. The accessory list turns a throw into the
+         * characteristic default. For smoke and CO that is a clear, so a detected
+         * alarm must always count as current.
          */
         unavailable?: () => never;
+        /**
+         * Whether the reader's value describes the device now. When it does not, a
+         * HomeKit read goes to {@link unavailable} and `refresh` skips the push.
+         */
+        isCurrent?: () => boolean;
         /**
          * HomeKit read to use when the reader has no value. `refresh` still
          * skips the push, so a missing value does not overwrite the cache.
@@ -79,12 +89,15 @@ export declare class CharacteristicBinder {
      * Readers returning `null`/`undefined` are skipped rather than written as a
      * default. A Nest device that has not reported a trait yet must keep its last
      * known value in HomeKit; substituting `0` would show a thermostat reading
-     * 0 °C or a smoke alarm reporting all-clear on no evidence.
+     * 0 °C or a smoke alarm reporting all-clear on no evidence. A value that is
+     * not current is skipped too, because a push would present it as news.
      *
      * A throwing reader is logged and skipped so one bad mapping cannot stop the
      * rest of the accessory from updating.
+     *
+     * @param isForced Send every value, also one that HAP has already.
      */
-    refresh(): void;
+    refresh(isForced?: boolean): void;
     /** Number of bound characteristics. Exposed for tests and diagnostics. */
     get size(): number;
 }

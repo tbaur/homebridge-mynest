@@ -145,11 +145,34 @@ export const APP_LAUNCH_TIMEOUT_MS = 120_000
 export const BATCH_UPDATE_TIMEOUT_MS = 30_000
 
 /**
- * How long a sent thermostat write is the base for the next one when Nest has
- * not echoed it back. After this, Nest's own state wins again, so a write Nest
- * quietly altered or dropped cannot steer later writes for long.
+ * How long a sent thermostat or Eco write is shown, and is the base for the
+ * next one, when Nest has not echoed it back. After this, Nest's own state wins
+ * again, so a write Nest quietly altered or dropped cannot steer later writes
+ * or stay on the tile for long.
  */
 export const THERMOSTAT_WRITE_ECHO_MAX_MS = 60_000
+
+/**
+ * How long a thermostat write can be on its way before the next one stops
+ * waiting for it and overtakes it. An "off" does not wait at all.
+ *
+ * HomeKit gives up after nine seconds. Under half of that, a change that waited
+ * still has time for its own answer.
+ */
+export const WRITE_HANG_MS = 4_000
+
+/**
+ * How long the report of an older thermostat change can still come once a newer
+ * one went out again. A change that somebody makes at the wall is not shown
+ * before that.
+ */
+export const LATE_REPORT_MS = 4_000
+
+/**
+ * How long after the answer to one phone HAP can still tell it what another one
+ * set before. HAP collects its events for a quarter of a second.
+ */
+export const LATE_EVENT_MS = 1_000
 
 /**
  * How long to hold a REST `subscribe` long-poll open before aborting it.
@@ -241,6 +264,15 @@ export const OBSERVE_CONNECT_TIMEOUT_MS = 30_000
  */
 export const OBSERVE_IDLE_TIMEOUT_MS = 10 * 60_000
 
+/**
+ * How long readings stay in HomeKit after the feed that carries them is lost.
+ *
+ * After this a read answers "No Response", because the last value may be hours
+ * old. Long enough to cover the half-hourly stream recycle, a session renewal,
+ * and a router that restarts, so none of those flash "No Response".
+ */
+export const FEED_LOSS_GRACE_MS = 5 * 60_000
+
 /** Delay before the first reconnect attempt after a transport drops. */
 export const RECONNECT_BASE_MS = 5_000
 
@@ -317,6 +349,23 @@ export const FORBIDDEN_REPROBE_MS = 15 * 60_000
  * its own expiry, so a renewal never interrupts a stream.
  */
 export const SESSION_EXPIRY_MARGIN_MS = 10 * 60_000
+
+/**
+ * Wait before a renewal is tried again, when it failed and the current token
+ * still works.
+ *
+ * Several tries still fit into {@link SESSION_EXPIRY_MARGIN_MS}.
+ */
+export const SESSION_RENEWAL_RETRY_MS = 2 * 60_000
+
+/**
+ * First wait after a refused sign-in that can pass. It doubles with every
+ * refusal in a row, up to {@link SIGN_IN_REFUSED_MAX_MS}.
+ */
+export const SIGN_IN_REFUSED_BASE_MS = 60_000
+
+/** Longest wait between two sign-ins while they are refused. */
+export const SIGN_IN_REFUSED_MAX_MS = 60 * 60_000
 
 /**
  * Lifetime requested for each Nest token, and assumed when the response does

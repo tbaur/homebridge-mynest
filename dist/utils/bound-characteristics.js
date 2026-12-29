@@ -74,6 +74,9 @@ class CharacteristicBinder {
         }
         characteristic.onGet(() => {
             try {
+                if (options.isCurrent?.() === false) {
+                    options.unavailable?.();
+                }
                 const value = read();
                 if (value === null || value === undefined) {
                     if (options.unavailable) {
@@ -104,11 +107,11 @@ class CharacteristicBinder {
             }
         });
         if (options.write) {
-            characteristic.onSet(async (value) => {
-                await options.write(value);
+            characteristic.onSet(async (value, _context, phone) => {
+                await options.write(value, phone);
             });
         }
-        this.#bindings.push({ characteristic, service, read, name });
+        this.#bindings.push({ characteristic, service, read, name, isCurrent: options.isCurrent });
         return characteristic;
     }
     /**
@@ -126,15 +129,21 @@ class CharacteristicBinder {
      * Readers returning `null`/`undefined` are skipped rather than written as a
      * default. A Nest device that has not reported a trait yet must keep its last
      * known value in HomeKit; substituting `0` would show a thermostat reading
-     * 0 °C or a smoke alarm reporting all-clear on no evidence.
+     * 0 °C or a smoke alarm reporting all-clear on no evidence. A value that is
+     * not current is skipped too, because a push would present it as news.
      *
      * A throwing reader is logged and skipped so one bad mapping cannot stop the
      * rest of the accessory from updating.
+     *
+     * @param isForced Send every value, also one that HAP has already.
      */
-    refresh() {
+    refresh(isForced = false) {
         for (const binding of this.#bindings) {
             let value;
             try {
+                if (binding.isCurrent?.() === false) {
+                    continue;
+                }
                 value = binding.read();
             }
             catch (error) {
@@ -144,7 +153,7 @@ class CharacteristicBinder {
             if (value === null || value === undefined) {
                 continue;
             }
-            binding.characteristic.updateValue(value);
+            push(binding.characteristic, value, isForced);
         }
     }
     /** Number of bound characteristics. Exposed for tests and diagnostics. */
@@ -173,6 +182,21 @@ class CharacteristicBinder {
     }
 }
 exports.CharacteristicBinder = CharacteristicBinder;
+/**
+ * Send a value to HomeKit, also to a phone whose last read failed.
+ *
+ * HAP drops a value that equals the stored one. After a failed read that phone
+ * shows "No Response", so without an event it would keep doing so until it
+ * happens to read again. `statusCode` is non-zero from the failure until the
+ * next good answer.
+ */
+function push(characteristic, value, isForced) {
+    const { statusCode, value: previous } = characteristic;
+    characteristic.updateValue(value);
+    if ((isForced || statusCode !== 0) && previous !== null && characteristic.value === previous) {
+        characteristic.sendEventNotification(previous);
+    }
+}
 /**
  * Homebridge exports HapStatusError as a type only, and the instance's
  * `name` is `Error`. The status code lives on `hapStatus`.

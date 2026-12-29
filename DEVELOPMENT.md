@@ -19,8 +19,11 @@ Two layers, meeting at the platform. Above it, accessories speak HomeKit. Below 
 | `src/api/observe.ts` | HTTP/2 Observe stream |
 | `src/api/framing.ts` / `protobuf.ts` | Length-delimited frames and trait decode |
 | `src/api/thermostat-write.ts` / `batch-update.ts` | Encode + POST Nest BatchUpdateState (setpoints and Eco Mode) |
+| `src/api/thermostat-queue.ts` | The order in which changes to one thermostat reach Nest: one write on its way, one that waits, and what happens to one that was overtaken |
 | `src/api/transport.ts` | Independent REST + Observe run loops (+ thermostat / Eco writes) |
 | `src/api/alarm-feed.ts` | Pure rule for whether the REST Protect alarm feed is live (refresh and answer clocks) |
+| `src/api/sign-in-refusals.ts` | How long to wait after a refused sign-in that can pass (Google's HTTP 403, a session answer that is not usable) |
+| `src/api/observe-feed.ts` | Pure rule for whether what Observe said about a device is still current, kept per device |
 | `src/api/circuit-breaker.ts` | Per-endpoint failure budget that parks a dead endpoint instead of hammering it |
 | `src/api/http.ts` | Shared fetch plumbing: client deadlines, bounded bodies, error classification |
 | `src/errors/` | Typed error hierarchy driving retry / breaker / fatal decisions |
@@ -38,6 +41,8 @@ Two layers, meeting at the platform. Above it, accessories speak HomeKit. Below 
 - **Google account sign-in only.** The Issue Token URL is restricted to Google's issueToken endpoint, so the cookies go nowhere else. Sessions renew from the Nest token's expiry.
 - **Observe ∪ REST.** Neither transport is a superset; thermostats are Observe-first; Observe-only Protects must appear.
 - **Life-safety honesty.** No invented Protect all-clear or motion from unverified Observe fields.
+- **No old reading passes for a current one.** Thermostats, Eco switches and temperature sensors throw `HapStatusError` from `onGet` when the feed is down, when the reconnect after an outage did not name the device, or when Nest has not reported yet, and so does every cached accessory that has no handler. Smoke, CO and occupancy do the same, and are marked inactive and faulted as well. A detected alarm never throws, because the accessory list turns a throw into HAP's default, which is a clear. Only a clear from a live REST feed ends it.
+- **A write that did not happen throws.** HAP stores the value of an `onSet` that resolves and sends it to every other phone. Refused by a setting is `NOT_ALLOWED_IN_CURRENT_STATE`; everything else is `SERVICE_COMMUNICATION_FAILURE`.
 - **HB2 update path.** Store getters; push with `updateValue(reader())` — never `getValue()`, never `updateValue(characteristic.value)`.
 - **Dependency-light.** Runtime dependency is `protobufjs` only; `fetch` and `http2` are Node built-ins.
 - **Dev-dependency hygiene.** An `overrides` entry pins transitive `js-yaml` to `^4.3.1` (GHSA-h67p-54hq-rp68 on 3.x via Jest coverage, and GHSA-5p4m-2wfm-xmqj on 4.x below 4.3.1). js-yaml 3 pulls `sprintf-js`, which has no patched release for CVE-2026-97058. It is dev-only and never shipped.

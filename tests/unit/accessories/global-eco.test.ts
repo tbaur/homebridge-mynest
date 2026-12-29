@@ -95,6 +95,8 @@ describe('GlobalEcoAccessory', () => {
 
       expect(service.getCharacteristic(Characteristic.On).value).toBe(true)
       expect(log.warns.join('\n')).toMatch(/not confirmed in 45s$/)
+      // Nest has said nothing, so the written value is not a reading either.
+      await expect(service.getCharacteristic(Characteristic.On).handleGetRequest()).rejects.toBe(-70402)
     } finally {
       jest.useRealTimers()
     }
@@ -185,7 +187,7 @@ describe('GlobalEcoAccessory', () => {
       handler.updateAllEco(false)
 
       await service.getCharacteristic(Characteristic.On).handleSetRequest(true)
-      await service.getCharacteristic(Characteristic.On).handleSetRequest(false)
+      await service.getCharacteristic(Characteristic.On).handleSetRequest(false).catch(() => undefined)
       jest.runAllImmediates()
       expect(service.getCharacteristic(Characteristic.On).value).toBe(true)
 
@@ -197,15 +199,33 @@ describe('GlobalEcoAccessory', () => {
     }
   })
 
-  it('reverts On when control is off', async () => {
+  it('answers No Response until Nest reports, and while the feed is down', async () => {
+    const { service, platform, handler } = build()
+    const on = service.getCharacteristic(Characteristic.On)
+
+    await expect(on.handleGetRequest()).rejects.toBe(-70402)
+
+    handler.updateAllEco(true)
+    await expect(on.handleGetRequest()).resolves.toBe(true)
+
+    jest.mocked(platform.isHouseEcoLive).mockReturnValue(false)
+    await expect(on.handleGetRequest()).rejects.toBe(-70402)
+  })
+
+  it('refuses On when control is off, without showing it to other phones', async () => {
     const { service, platform, log, handler } = build({ allowThermostatControl: false })
     handler.updateAllEco(false)
     jest.spyOn(platform, 'applyGlobalEcoWrite').mockResolvedValue(false)
+    const on = service.getCharacteristic(Characteristic.On)
+    const shown: unknown[] = []
+    on.on('change', ({ newValue }) => shown.push(newValue))
 
-    await service.getCharacteristic(Characteristic.On).handleSetRequest(true)
+    // -70412 is HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE.
+    await expect(on.handleSetRequest(true)).rejects.toBe(-70412)
     await new Promise<void>((resolve) => setImmediate(resolve))
 
-    expect(service.getCharacteristic(Characteristic.On).value).toBe(false)
+    expect(shown).not.toContain(true)
+    expect(on.value).toBe(false)
     expect(log.warns.join('\n')).toMatch(/thermostat control is off/)
   })
 

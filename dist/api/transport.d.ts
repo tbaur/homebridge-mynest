@@ -20,6 +20,7 @@ import { type Http2Connect } from './observe';
 import type { FetchLike } from './http';
 import { type ThermostatSetpointWrite } from './thermostat-write';
 import { CircuitBreaker, type CircuitBreakerStatus } from './circuit-breaker';
+import { SignInRefusals } from './sign-in-refusals';
 import type { Logger } from '../utils/logger';
 export interface NestTransportOptions {
     /** Produces the Nest token behind each session. */
@@ -56,6 +57,14 @@ export interface NestTransportOptions {
      */
     onRestAlarmFeedChange?: (available: boolean) => void;
     /**
+     * Called when readings of some device stop being current, or are again.
+     *
+     * A device that both feeds report is read from the one that is up, and the
+     * platform makes that choice when it syncs. On a quiet house nothing else
+     * causes a sync at that moment.
+     */
+    onReadingCurrencyChange?: () => void;
+    /**
      * Optional metrics hooks for the opt-in diagnostics collector.
      * All callbacks are fire-and-forget; failures must not reach the loops.
      */
@@ -75,6 +84,8 @@ export interface NestTransportOptions {
     statusHeartbeatMs?: number;
     observeSilenceCheckMs?: number;
     forbiddenReprobeMs?: number;
+    /** Shared by every transport that the platform makes. Defaults to a fresh one. */
+    signInRefusals?: SignInRefusals;
     /** Injected REST subscribe breaker (tests); defaults to a fresh instance. */
     restCircuitBreaker?: CircuitBreaker;
     /** Injected `app_launch` breaker (tests); defaults to a fresh instance. */
@@ -101,8 +112,8 @@ export interface TransportStatus {
     readonly observeFrames: number;
     readonly restCycles: number;
     readonly knownObjects: number;
-    readonly observeState: 'connected' | 'connecting' | 'stopped' | 'forbidden_dead';
-    readonly restState: 'running' | 'stopped' | 'forbidden_dead';
+    readonly observeState: 'connected' | 'connecting' | 'stopped' | 'forbidden_dead' | 'sign_in_refused';
+    readonly restState: 'running' | 'stopped' | 'forbidden_dead' | 'sign_in_refused';
     readonly lastObserveFrameAgeSec: number | null;
     /**
      * Seconds since the last REST refresh. An unanswered subscribe idle counts.
@@ -115,6 +126,12 @@ export interface TransportStatus {
      * published and are marked inactive and faulted when this is false.
      */
     readonly isRestAlarmFeedAvailable: boolean;
+    /**
+     * Whether readings other than Protect alarms that came from REST may be shown
+     * as current. Looser than {@link isRestAlarmFeedAvailable}: an alarm that may
+     * be stale is marked at once, a temperature is not worth a flapping tile.
+     */
+    readonly isRestDataCurrent: boolean;
     /**
      * True while most recent Observe frames fail to decode.
      *
@@ -134,6 +151,11 @@ export declare class NestTransport {
     constructor(options: NestTransportOptions);
     get status(): TransportStatus;
     /**
+     * Whether what Observe has said about a device may be shown as current.
+     * Decided by {@link ObserveFeedClock}.
+     */
+    isObserveCurrent(resourceId: string): boolean;
+    /**
      * Authenticate and take the first full read of the account.
      *
      * Resolves once REST has been enumerated, which is enough to publish
@@ -141,9 +163,10 @@ export declare class NestTransport {
      * pushed as an update rather than being waited for. Blocking on it would
      * delay every REST-visible device behind the slower transport.
      *
-     * @throws {AuthenticationError} When the sign-in is rejected.
-     * @throws {SessionShapeError} When the session is one this plugin cannot use.
-     *   Nothing can proceed without a session, so both are surfaced rather than retried.
+     * @throws {AuthenticationError} When the sign-in is rejected. Nothing can
+     *   proceed without a session, so this is surfaced rather than retried.
+     * @throws {SignInRefusedError | SessionShapeError} When it is refused in a way
+     *   that can pass.
      */
     start(): Promise<void>;
     /**
@@ -152,10 +175,19 @@ export declare class NestTransport {
      * Observe-only thermostats have no REST `/v5/put` path; this is the write
      * Nest's own web app uses. Callers should already have gated on
      * `allowThermostatControl`.
+     *
+     * Writes to one thermostat have to come one at a time, see
+     * {@link ThermostatQueue}. Two that overlap can land in either order.
+     *
+     * @param build Makes the write from what Nest reports now. Called for every
+     *   attempt, because one can come half a minute after the last, and someone can
+     *   switch the thermostat off in between.
+     * @param retries Ends the retries. A request that is out is left to finish.
+     * @returns The write that Nest accepted.
      */
-    updateThermostatSettings(write: ThermostatSetpointWrite): Promise<void>;
+    updateThermostatSettings(build: () => ThermostatSetpointWrite, retries: AbortSignal, maxAttempts?: number): Promise<ThermostatSetpointWrite>;
     /** Push Eco on/off through BatchUpdateState for one thermostat. */
-    updateEcoMode(resourceId: string, ecoOn: boolean): Promise<void>;
+    updateEcoMode(resourceId: string, ecoOn: boolean, retries: AbortSignal, maxAttempts?: number): Promise<void>;
     /** Stop both loops and release the session. */
     stop(): void;
 }

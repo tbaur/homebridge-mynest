@@ -10,7 +10,7 @@
 import {
   ALARM_FEED_STALE_GRACE_MS,
   NestSignals,
-  SESSION_FORMAT_SUMMARY,
+  CONFIG_INVALID_SUMMARY,
   SIGN_IN_REJECTED_SUMMARY,
   type SignalWriter,
 } from '../../src/nest-signals'
@@ -146,11 +146,11 @@ describe('NestSignals', () => {
     expect(writer.latest.get('auth-failed')?.active).toBe(true)
   })
 
-  it('names the session format when that is why the plugin stopped', () => {
-    signals.noteStopped('session')
+  it('keeps the first reason that the plugin stopped for', () => {
+    signals.noteStopped('config')
     signals.noteStopped('sign-in')
 
-    expect(writer.latest.get('auth-failed')?.summary).toBe(SESSION_FORMAT_SUMMARY)
+    expect(writer.latest.get('auth-failed')?.summary).toBe(CONFIG_INVALID_SUMMARY)
   })
 
   it('keeps the first grace timer when start runs again', () => {

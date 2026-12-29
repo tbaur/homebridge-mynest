@@ -25,14 +25,15 @@
  *    reported as occupancy rather than dressed up as motion.
  */
 
-import type { AlarmLevel, OccupancySource, ProtectState } from '../types/device'
+import type { AlarmLevel, FeedCurrency, OccupancySource, ProtectState } from '../types/device'
 import type { TopazBucket } from '../types/nest'
 import type { ObserveState } from './observe-state'
 import {
-  isPlausibleTemperature,
+  pickReading,
   readEnum,
   readHumidity,
   readNumber,
+  readPlausibleRestTemperature,
   readTemperatureC,
 } from './traits'
 
@@ -62,13 +63,26 @@ export function toAlarmLevel(status: unknown): AlarmLevel | undefined {
   return 'emergency'
 }
 
-/** Whether the Observe stream says the device is reachable. */
-function readOnline(state: ObserveState, resourceId: string): boolean | undefined {
+/**
+ * Whether the Observe stream says the device is reachable.
+ *
+ * An outage of that feed makes "online" unknown, but "offline" stays. REST does
+ * not say that a Protect is offline, so its last clear would otherwise pass for
+ * a current one. Alarms are not affected, because they show either way.
+ */
+function readOnline(
+  state: ObserveState,
+  resourceId: string,
+  isFeedCurrent: FeedCurrency | undefined,
+): boolean | undefined {
   const status = readEnum(state.trait(resourceId, 'liveness'), 'status')
   if (status === undefined) {
     return undefined
   }
-  return status === 'LIVENESS_DEVICE_STATUS_ONLINE'
+  if (status !== 'LIVENESS_DEVICE_STATUS_ONLINE') {
+    return false
+  }
+  return isFeedCurrent?.observe === false ? undefined : true
 }
 
 /**
@@ -145,14 +159,15 @@ export function resolveOccupancy(options: {
   const { topaz, isLinePowered, restAlarmFeedAvailable = true } = options
 
   if (!restAlarmFeedAvailable) {
+    // REST has not listed the house, or not completely, so a missing object
+    // does not mean that this Protect is Observe-only.
+    if (!topaz) {
+      return { occupancySource: 'unavailable_rest_stale' }
+    }
     // Keep last auto_away when we have it so the occupancy service is not torn
     // down for a Nest outage; the accessory marks the tile faulted/inactive.
     // Unknown power is not a veto: the boolean is already Nest's verdict.
-    if (
-      topaz
-      && isLinePowered !== false
-      && typeof topaz.auto_away === 'boolean'
-    ) {
+    if (isLinePowered !== false && typeof topaz.auto_away === 'boolean') {
       return {
         isOccupied: !topaz.auto_away,
         occupancySource: 'unavailable_rest_stale',
@@ -190,10 +205,17 @@ export function readProtectState(options: {
    * Defaults to true for tests that only exercise merge maths.
    */
   restAlarmFeedAvailable?: boolean
+  /** Defaults to both feeds being current. */
+  isFeedCurrent?: FeedCurrency
 }): ProtectState {
-  const { state, resourceId, topaz, restAlarmFeedAvailable = true } = options
+  const { state, resourceId, topaz, restAlarmFeedAvailable = true, isFeedCurrent } = options
   const isLinePowered = readLinePowered(state, resourceId, topaz)
   const isAlarmFeedStale = !restAlarmFeedAvailable && topaz !== undefined
+  const { temperatureC, readingSource } = pickReading({
+    observe: readTemperatureC(state.trait(resourceId, 'temperature')),
+    rest: readPlausibleRestTemperature(topaz?.current_temperature),
+    isFeedCurrent,
+  })
 
   return {
     // Missing numbers stay undefined. The accessory still publishes the sensor
@@ -204,23 +226,17 @@ export function readProtectState(options: {
     isAlarmFeedStale: isAlarmFeedStale || undefined,
     isBatteryLow: readBatteryLow(state, resourceId, topaz),
     batteryVolts: toVolts(readNumber(topaz, 'battery_level')),
-    isOnline: readOnline(state, resourceId),
+    isOnline: readOnline(state, resourceId, isFeedCurrent),
     isLinePowered,
     ...resolveOccupancy({ topaz, isLinePowered, restAlarmFeedAvailable }),
-    temperatureC: readTemperatureC(state.trait(resourceId, 'temperature'))
-      ?? readPlausibleRestTemperature(topaz?.current_temperature),
+    temperatureC,
+    temperatureSource: readingSource,
     humidity: readHumidity(state.trait(resourceId, 'humidity')),
   }
 }
 
 function toVolts(millivolts: number | undefined): number | undefined {
   return millivolts === undefined ? undefined : millivolts / MILLIVOLTS_PER_VOLT
-}
-
-function readPlausibleRestTemperature(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) && isPlausibleTemperature(value)
-    ? value
-    : undefined
 }
 
 /**

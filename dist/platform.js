@@ -20,9 +20,10 @@ const errors_1 = require("./errors");
 const transport_1 = require("./api/transport");
 const cookie_store_1 = require("./api/cookie-store");
 const google_auth_1 = require("./api/google-auth");
+const thermostat_queue_1 = require("./api/thermostat-queue");
+const sign_in_refusals_1 = require("./api/sign-in-refusals");
 const nest_signals_1 = require("./nest-signals");
 const pagerduty_signals_1 = require("./pagerduty-signals");
-const thermostat_write_1 = require("./api/thermostat-write");
 const collector_1 = require("./diagnostics/collector");
 const format_1 = require("./diagnostics/format");
 const classify_1 = require("./state/classify");
@@ -95,9 +96,6 @@ function formatDelay(ms) {
     return seconds < 120 ? `${seconds}s` : `${Math.round(seconds / 60)} min`;
 }
 function stopReasonFor(error) {
-    if (error instanceof errors_1.SessionShapeError) {
-        return 'session';
-    }
     return error instanceof errors_1.ConfigurationError ? 'config' : 'sign-in';
 }
 /** Device kinds as they read in the log. */
@@ -111,9 +109,10 @@ const KIND_LABELS = {
  *
  * Unbounded fan-out sent one BatchUpdateState POST per thermostat at once, with
  * no breaker in front of them; a single 429 or WAF 403 from that burst fails
- * the batch and the user retries, feeding the loop.
+ * the batch and the user retries, feeding the loop. With three, six thermostats
+ * are done before HomeKit gives up, also when Nest takes four seconds for each.
  */
-const ECO_WRITE_CONCURRENCY = 2;
+const ECO_WRITE_CONCURRENCY = 3;
 /** Whether a redacted structured-log line is still valid JSON. */
 function isParseableJson(value) {
     try {
@@ -199,6 +198,7 @@ class MyNestPlatform {
     #fatalReminderTimer = null;
     #startRetryTimer = null;
     #startRetryAttempt = 0;
+    #signInRefusals = new sign_in_refusals_1.SignInRefusals();
     #lastDiagnosticsHealth = null;
     /** One-shot startup line after the first HomeKit inventory sync. */
     #hasLoggedPlatformReady = false;
@@ -261,9 +261,31 @@ class MyNestPlatform {
     configureAccessory(accessory) {
         this.#log.debug(`Restoring ${accessory.displayName} from cache`);
         this.#cachedAccessories.set(accessory.UUID, accessory);
-        // A cached Protect can still be smoke/CO clear and active from the last
-        // good session. No handler exists until Nest answers, so fault it now.
-        this.#holdUnpublishedProtectAlarms();
+        // Everything on it is from the last good session: a Protect can be clear
+        // and active, a thermostat can be at yesterday's temperature. No handler
+        // exists until Nest answers.
+        this.#holdAccessory(accessory);
+    }
+    /** Whether what a feed has said about a device still describes it. */
+    isFeedLive(source, deviceId) {
+        const transport = this.#transport;
+        if (!transport) {
+            return false;
+        }
+        return source === 'rest'
+            ? transport.status.isRestDataCurrent
+            : transport.isObserveCurrent((0, classify_1.toResourceId)(deviceId));
+    }
+    /** Whether Nest vouches for every thermostat that the house Eco switch sums up. */
+    isHouseEcoLive() {
+        return this.#transport !== null
+            && this.#observedThermostatIds().every((deviceId) => this.isFeedLive('observe', deviceId));
+    }
+    /** Thermostats that Observe reports. REST-only ones never get an Eco trait. */
+    #observedThermostatIds() {
+        return [...this.#lastInventory?.thermostats.values() ?? []]
+            .filter((device) => device.identity.sources.observe)
+            .map((device) => device.identity.id);
     }
     async #start() {
         if (!this.#config) {
@@ -275,11 +297,9 @@ class MyNestPlatform {
             // A config error is less severe than a revoked sign-in, so it cannot
             // warrant a more destructive response.
             this.#log.error('Invalid configuration; accessories kept but will not update until it is corrected.');
-            this.#holdUnpublishedProtectAlarms();
             this.#signals?.noteStopped('config');
             return;
         }
-        this.#holdUnpublishedProtectAlarms();
         this.#signals?.start();
         this.#startedAt = Date.now();
         const diagnostics = this.#diagnostics;
@@ -297,8 +317,13 @@ class MyNestPlatform {
             onObserveSessionStart: () => this.#beginObserveSnapshot(),
             onFatal: (error) => this.#handleFatal(error),
             onCircuitOpen: () => diagnostics?.breakerTrip(),
+            signInRefusals: this.#signInRefusals,
             onRestAlarmFeedChange: () => {
                 // Force every Protect to re-evaluate smoke/CO from feed availability.
+                this.#bucketsChanged = true;
+                this.#scheduleUpdate();
+            },
+            onReadingCurrencyChange: () => {
                 this.#bucketsChanged = true;
                 this.#scheduleUpdate();
             },
@@ -347,8 +372,8 @@ class MyNestPlatform {
      * Retry `#start` with backoff after a transient startup failure.
      *
      * `didFinishLaunching` fires once, so without this a single blip at boot left
-     * the plugin permanently idle — and cache-restored Protect tiles keep whatever
-     * smoke/CO value Homebridge persisted, with no handler to mark them faulted.
+     * the plugin permanently idle. A refused sign-in sets its own wait, and the
+     * transport has already logged it.
      */
     #scheduleStartRetry(reason) {
         if (this.#isShuttingDown || this.#hasFatal || this.#startRetryTimer) {
@@ -356,10 +381,10 @@ class MyNestPlatform {
         }
         this.#transport?.stop();
         this.#transport = null;
-        this.#holdUnpublishedProtectAlarms();
-        this.#startRetryAttempt++;
-        const delayMs = (0, retry_1.computeBackoffMs)(this.#startRetryAttempt);
-        this.#log.warn(`Could not connect to Nest (${reason}), retrying in ${formatDelay(delayMs)}`);
+        const refusedForMs = (this.#signInRefusals.last?.retryAt ?? 0) - Date.now();
+        const isRefused = refusedForMs > 0;
+        const delayMs = isRefused ? refusedForMs : (0, retry_1.computeBackoffMs)(++this.#startRetryAttempt);
+        this.#log[isRefused ? 'debug' : 'warn'](`Could not connect to Nest (${reason}), retrying in ${formatDelay(delayMs)}`);
         this.#startRetryTimer = setTimeout(() => {
             this.#startRetryTimer = null;
             if (this.#isShuttingDown || this.#hasFatal) {
@@ -401,6 +426,9 @@ class MyNestPlatform {
         this.#observeSnapshotIds = null;
         this.#observeRemovalCandidates.clear();
         this.#globalEco?.dispose();
+        for (const handler of this.#handlers.values()) {
+            handler.dispose();
+        }
         this.#transport?.stop();
         this.#transport = null;
         this.#signals?.close();
@@ -414,15 +442,13 @@ class MyNestPlatform {
      * refused only produces the same refusal every few seconds.
      *
      * Accessories stay in HomeKit: tearing down rooms and automations would be
-     * worse than showing last-known values until the user restarts with new
-     * cookies.
+     * worse than "No Response" until the user restarts with new cookies.
      */
     #handleFatal(error) {
         if (this.#hasFatal) {
             return;
         }
         this.#hasFatal = true;
-        const isSessionShape = error instanceof errors_1.SessionShapeError;
         const message = error instanceof errors_1.AuthenticationError
             ? error.operatorMessage ?? signInRejectedMessage(error.httpStatus)
             : error.message;
@@ -432,7 +458,8 @@ class MyNestPlatform {
         // Mark Protect smoke/CO inactive/faulted while handlers can still refresh.
         // `#stop` sets `#isShuttingDown` and drops `#scheduleUpdate`, so the
         // transport's onRestAlarmFeedChange callback would not reach HomeKit.
-        this.#holdUnpublishedProtectAlarms();
+        // Everything else answers "No Response" once `#stop` has dropped the
+        // transport, because `isFeedLive` is then false.
         try {
             this.#syncAccessories({
                 changedIds: null,
@@ -449,11 +476,8 @@ class MyNestPlatform {
         // transport heartbeat and the diagnostics timer, so without this the plugin
         // emits nothing ever again while HomeKit keeps serving frozen readings, and
         // the single error line above scrolls out of the log within hours.
-        const reminder = isSessionShape
-            ? 'Still stopped: unsupported Nest session format. Readings are frozen.'
-            : `Still stopped: ${message}`;
         this.#fatalReminderTimer = setInterval(() => {
-            this.#log.error(reminder);
+            this.#log.error(`Still stopped: ${message}`);
         }, FATAL_REMINDER_MS);
         this.#fatalReminderTimer.unref?.();
     }
@@ -463,6 +487,12 @@ class MyNestPlatform {
         for (const resourceId of changed) {
             // Observe keys resources as DEVICE_…; accessories are keyed by bare id.
             this.#pendingChangedIds.add((0, classify_1.toDeviceId)(resourceId));
+        }
+        // Nest just named these, so they are not gone. A slow link can deliver the
+        // rest of a burst after it was judged complete, and without this two slow
+        // reconnects in a row removed a device that Nest reported both times.
+        for (const update of traits) {
+            this.#observeRemovalCandidates.delete(update.resourceId);
         }
         if (this.#observeSnapshotIds) {
             for (const update of traits) {
@@ -660,6 +690,7 @@ class MyNestPlatform {
             buckets: this.#buckets,
             ignoredDeviceIds: this.#config.ignoredDeviceIds,
             restAlarmFeedAvailable: isFeedAvailable,
+            isFeedLive: (source, deviceId) => this.isFeedLive(source, deviceId),
         });
         this.#lastInventory = inventory;
         // A reconnect snapshot names every device; a typical patch names one.
@@ -740,6 +771,7 @@ class MyNestPlatform {
         }
         this.#log.info(`${device.identity.name}: now a ${KIND_LABELS[device.identity.kind]}, rebuilding services`);
         handler.removeAllServices();
+        handler.dispose();
         this.#handlers.delete(device.identity.id);
         return undefined;
     }
@@ -814,122 +846,124 @@ class MyNestPlatform {
         return new temperature_sensor_1.TemperatureSensorAccessory(this, accessory, device, log);
     }
     /**
-     * Apply a HomeKit-originated thermostat change via Nest BatchUpdateState.
+     * Send a mode or setpoint write. The caller has checked that control is on.
      *
-     * No-ops when control is disabled so characteristics can stay writable for
-     * HomeKit presentation without guessing at HVAC writes. The accessory logs
-     * the user-facing success / ignore line.
+     * For the parameters see {@link NestTransport.updateThermostatSettings}.
      *
-     * @returns The write that was sent, or `null` when control is off.
+     * @returns The write that Nest accepted.
      */
-    async applyThermostatWrite(deviceId, state, patch) {
-        if (!this.#config?.allowThermostatControl) {
-            return null;
-        }
-        const transport = this.#transport;
-        if (!transport) {
-            throw new errors_1.ConfigurationError('Nest transport is not running');
-        }
-        const write = (0, thermostat_write_1.buildThermostatSetpointWrite)((0, classify_1.toResourceId)(deviceId), state, patch);
-        await transport.updateThermostatSettings(write);
-        return write;
+    async applyThermostatWrite(build, retries, maxAttempts) {
+        return this.#requireTransport().updateThermostatSettings(build, retries, maxAttempts);
     }
-    /**
-     * Set Eco on one thermostat via Nest BatchUpdateState.
-     *
-     * @returns `true` when a Nest write was sent; `false` when control is off.
-     */
-    async applyEcoWrite(deviceId, ecoOn) {
-        if (!this.#config?.allowThermostatControl) {
-            return false;
-        }
-        const transport = this.#transport;
-        if (!transport) {
+    /** Set Eco on one thermostat. The same terms as {@link applyThermostatWrite}. */
+    async applyEcoWrite(deviceId, ecoOn, retries, maxAttempts) {
+        await this.#requireTransport().updateEcoMode((0, classify_1.toResourceId)(deviceId), ecoOn, retries, maxAttempts);
+    }
+    #requireTransport() {
+        if (!this.#transport) {
             throw new errors_1.ConfigurationError('Nest transport is not running');
         }
-        await transport.updateEcoMode((0, classify_1.toResourceId)(deviceId), ecoOn);
-        return true;
+        return this.#transport;
     }
     /**
      * Set Eco on every published Nest thermostat.
      *
      * @returns `true` only when every targeted thermostat accepted the write.
-     *   `false` when control is off or there are no thermostats. Any failed
-     *   write throws, including when some thermostats already accepted it.
+     *   `false` when control is off. Any failed write throws, including when some
+     *   thermostats already accepted it, and so does having no complete list of
+     *   thermostats to write to.
      */
     async applyGlobalEcoWrite(ecoOn) {
         if (!this.#config?.allowThermostatControl) {
             return false;
         }
-        const transport = this.#transport;
-        if (!transport) {
-            throw new errors_1.ConfigurationError('Nest transport is not running');
-        }
+        this.#requireTransport();
         // Live handlers only — cached ghosts awaiting prune must not fail the batch.
         // `context` is optional-chained because Homebridge assigns it verbatim from
         // the persisted cache, so an accessory stored without one restores with
         // `undefined` and would otherwise throw here and fail every Eco press.
-        const deviceIds = [...this.#cachedAccessories.values()]
+        const known = [...this.#cachedAccessories.values()]
             .map((accessory) => accessory.context)
-            .filter((context) => (context?.kind === 'thermostat'
-            && context.synthetic !== 'global_eco'
-            && this.#handlers.has(context.deviceId)))
-            .map((context) => context.deviceId);
-        if (deviceIds.length === 0) {
-            this.#log.warn('Nest Eco Mode: no thermostats to update');
-            return false;
+            .filter((context) => (context?.kind === 'thermostat' && context.synthetic !== 'global_eco'));
+        const thermostats = known.flatMap(({ deviceId, displayName }) => {
+            const handler = this.#handlers.get(deviceId);
+            return handler instanceof thermostat_1.ThermostatAccessory ? [{ handler, displayName }] : [];
+        });
+        if (thermostats.length === 0) {
+            throw new Error('no thermostats to update');
         }
-        // Bounded fan-out: these are unguarded writes to a private Nest gateway.
-        const results = [];
-        for (let index = 0; index < deviceIds.length; index += ECO_WRITE_CONCURRENCY) {
-            const batch = deviceIds.slice(index, index + ECO_WRITE_CONCURRENCY);
-            results.push(...await Promise.allSettled(batch.map(async (deviceId) => {
-                await transport.updateEcoMode((0, classify_1.toResourceId)(deviceId), ecoOn);
-            })));
+        // Until the first snapshot settles, a cached thermostat without a handler is
+        // one that Nest has not named yet, not a leftover. Skipping it would report
+        // the whole house as done.
+        if (!this.#hasSettledObserveSnapshot && thermostats.length < known.length) {
+            throw new Error('Nest has not listed every thermostat yet');
         }
-        const failedIds = [];
+        // Every thermostat gets the change now, so that a newer one for the same
+        // thermostat finds it. The writes go out a few at a time.
+        const pace = new thermostat_queue_1.WritePace(ECO_WRITE_CONCURRENCY);
+        const results = await Promise.allSettled(thermostats.map(({ handler }) => handler.change({ ecoOn }, { pace })));
+        let failedCount = 0;
         for (const [index, result] of results.entries()) {
-            const deviceId = deviceIds[index];
-            if (deviceId && result.status === 'rejected') {
-                failedIds.push(deviceId);
-                this.#log.warn(`Nest Eco Mode: ${deviceId} failed: ${(0, sanitizers_1.sanitizeError)(result.reason)}`);
+            if (result.status === 'rejected') {
+                failedCount++;
+                const name = thermostats[index]?.displayName ?? 'thermostat';
+                this.#log.warn(`Nest Eco Mode: ${name} failed: ${(0, sanitizers_1.sanitizeError)(result.reason)}`);
             }
         }
-        if (failedIds.length > 0) {
-            throw new Error(`${failedIds.length} of ${deviceIds.length} thermostats failed`);
+        if (failedCount > 0) {
+            throw new Error(`${failedCount} of ${thermostats.length} thermostats failed`);
         }
         return true;
     }
     /**
-     * Fault cached Protect smoke and CO that do not have a live handler yet.
+     * Stop a cached accessory from passing for a live one.
      *
-     * Homebridge will answer a paired read from the persisted characteristics
-     * until a handler exists. After a healthy run those are a live all-clear.
-     * The real accessory replaces these handlers when Nest publishes the device.
+     * With no handler, HAP answers reads from the persisted values, and stores a
+     * write and reports success. That is so until Nest names the device, which
+     * can be hours in an outage and never with an unusable config. The real
+     * accessory replaces these handlers when it is published.
+     *
+     * Goes by the services, not by the context, because a context that cannot be
+     * read must not leave a tile unguarded.
      */
-    #holdUnpublishedProtectAlarms() {
-        const { Characteristic } = this.api.hap;
-        for (const accessory of this.#cachedAccessories.values()) {
-            const context = accessory.context;
-            if (context?.kind !== 'protect') {
+    #holdAccessory(accessory) {
+        const { Characteristic, HAPStatus, HapStatusError, Perms } = this.api.hap;
+        const refuse = () => {
+            throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+        };
+        const { SmokeDetected, CarbonMonoxideDetected, OccupancyDetected } = Characteristic;
+        const alarms = [
+            { service: this.Service.SmokeSensor, type: SmokeDetected, held: SmokeDetected.SMOKE_DETECTED },
+            { service: this.Service.CarbonMonoxideSensor, type: CarbonMonoxideDetected, held: CarbonMonoxideDetected.CO_LEVELS_ABNORMAL },
+            { service: this.Service.OccupancySensor, type: OccupancyDetected, held: undefined },
+        ];
+        // Set by the plugin rather than read from Nest, so they are never old.
+        const fixedTypes = [Characteristic.Name.UUID, Characteristic.ChargingState.UUID];
+        for (const service of accessory.services) {
+            if (service.UUID === this.Service.AccessoryInformation.UUID) {
                 continue;
             }
-            if (context.deviceId && this.#handlers.has(context.deviceId)) {
-                continue;
-            }
-            for (const service of [
-                accessory.getService(this.Service.SmokeSensor),
-                accessory.getService(this.Service.CarbonMonoxideSensor),
-                accessory.getService(this.Service.OccupancySensor),
-            ]) {
-                if (!service) {
-                    continue;
-                }
-                // Do not install a throwing getter. The accessory list catches that
-                // throw and substitutes the characteristic default, which is a clear.
+            const alarm = alarms.find((entry) => entry.service.UUID === service.UUID);
+            if (alarm) {
                 service.getCharacteristic(Characteristic.StatusActive).updateValue(false);
                 service.getCharacteristic(Characteristic.StatusFault)
                     .updateValue(Characteristic.StatusFault.GENERAL_FAULT);
+                // An alarm from before the restart keeps answering. The accessory list
+                // replaces a failed read with HAP's default, which is a clear.
+                const detected = service.getCharacteristic(alarm.type);
+                detected.onGet(() => (alarm.held !== undefined && detected.value === alarm.held ? alarm.held : refuse()));
+                continue;
+            }
+            for (const characteristic of service.characteristics) {
+                if (fixedTypes.includes(characteristic.UUID)) {
+                    continue;
+                }
+                if (characteristic.props.perms.includes(Perms.PAIRED_READ)) {
+                    characteristic.onGet(refuse);
+                }
+                if (characteristic.props.perms.includes(Perms.PAIRED_WRITE)) {
+                    characteristic.onSet(refuse);
+                }
             }
         }
     }
@@ -967,8 +1001,9 @@ class MyNestPlatform {
             return;
         }
         const known = new Set((0, registry_1.listDevices)(inventory).map((device) => device.identity.id));
-        for (const deviceId of [...this.#handlers.keys()]) {
+        for (const [deviceId, handler] of this.#handlers) {
             if (!known.has(deviceId)) {
+                handler.dispose();
                 this.#handlers.delete(deviceId);
             }
         }
@@ -1009,15 +1044,18 @@ class MyNestPlatform {
      * are left out because they never get an Eco trait. Off when there is no
      * Observe thermostat or any observed one reports Eco off. Until the Observe
      * snapshot settles and every observed thermostat has reported Eco, the
-     * switch keeps its value. Turning it on/off writes Eco to each thermostat
-     * (requires `allowThermostatControl`).
+     * switch keeps its value and a read answers "No Response". The same goes for
+     * a thermostat whose report is from before an outage. Turning it on/off writes
+     * Eco to each thermostat (requires `allowThermostatControl`).
      */
     #syncGlobalEco(inventory) {
         if (!this.#config?.exposeGlobalEcoSwitch) {
-            this.#removeGlobalEco();
+            // An unreadable setting is not a request to remove the switch.
+            if (this.#config?.exposeGlobalEcoSwitch === false) {
+                this.#removeGlobalEco();
+            }
             return;
         }
-        const thermostats = (0, registry_1.listDevices)(inventory).filter((device) => (0, device_1.isDeviceOfKind)(device, 'thermostat'));
         if (!this.#globalEco) {
             this.#publishGlobalEco();
         }
@@ -1025,14 +1063,15 @@ class MyNestPlatform {
         // house switch for the life of the process. Until Observe has settled, and
         // while any Observe thermostat has not reported Eco, the aggregate is
         // unknown rather than Off, so the switch keeps what it shows.
-        const observed = thermostats.filter((device) => device.identity.sources.observe);
+        const ecoStates = this.#observedThermostatIds()
+            .map((deviceId) => inventory.thermostats.get(deviceId)?.state.isEcoActive);
         const isAggregateUnknown = !this.#hasSettledObserveSnapshot
-            || observed.some((device) => device.state.isEcoActive === undefined);
+            || !this.isHouseEcoLive()
+            || ecoStates.includes(undefined);
         if (isAggregateUnknown) {
             return;
         }
-        const allEco = observed.length > 0
-            && observed.every((device) => device.state.isEcoActive === true);
+        const allEco = ecoStates.length > 0 && ecoStates.every((isEcoActive) => isEcoActive === true);
         this.#globalEco?.updateAllEco(allEco);
     }
     #publishGlobalEco() {

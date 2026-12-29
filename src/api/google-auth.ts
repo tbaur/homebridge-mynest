@@ -19,7 +19,7 @@
  * Google last issued.
  */
 
-import { ApiParseError, AuthenticationError, createApiError } from '../errors'
+import { ApiParseError, AuthenticationError, SignInRefusedError, createApiError } from '../errors'
 import {
   GOOGLE_SIGN_IN_TIMEOUT_MS,
   GOOGLE_USER_AGENT,
@@ -58,6 +58,12 @@ export interface GoogleAuthOptions {
   log: Logger
   fetchImpl?: FetchLike
 }
+
+/**
+ * OAuth error codes that mean the server is failing or busy, from RFC 6749
+ * section 4.1.2.1. Every other code refuses the request itself.
+ */
+const TEMPORARY_OAUTH_ERRORS: ReadonlySet<string> = new Set(['server_error', 'temporarily_unavailable'])
 
 /** The subset of the issueToken response the plugin reads. */
 interface IssueTokenResponse {
@@ -167,6 +173,9 @@ export class GoogleAuth implements TokenSource {
    *
    * @throws {AuthenticationError} When Google rejects the cookies or Nest
    *   rejects the Google token. Signing in again would be refused too.
+   * @throws {SignInRefusedError} When Google answers HTTP 403, which can pass.
+   * @throws {ApiParseError} When an answer carries neither a token nor a
+   *   refusal. Signing in again can work.
    */
   async mintToken(signal?: AbortSignal): Promise<NestToken> {
     const googleToken = await this.#issueGoogleToken(signal)
@@ -197,20 +206,28 @@ export class GoogleAuth implements TokenSource {
       signal,
     })
 
-    if (response.status === 400 || response.status === 401 || response.status === 403) {
+    if (response.status === 400 || response.status === 401) {
       throw new AuthenticationError(undefined, { status: response.status })
+    }
+    if (response.status === 403) {
+      throw new SignInRefusedError()
     }
     if (response.status >= 400) {
       throw createApiError(response.status, `${sanitizeUrl(url)} returned HTTP ${response.status}`)
     }
 
-    const body = parseJson<IssueTokenResponse>(url, response)
-    if (typeof body.access_token !== 'string' || body.access_token.length === 0) {
+    const body = parseJson<IssueTokenResponse | null>(url, response)
+    if (typeof body?.access_token !== 'string' || body.access_token.length === 0) {
       // Google answers a signed-out or expired cookie with HTTP 200 and an
-      // `error` field such as "USER_LOGGED_OUT".
-      const reason = typeof body.error === 'string' ? ` (${sanitizeString(body.error)})` : ''
+      // `error` field such as "USER_LOGGED_OUT". A failing server and an answer
+      // with no error at all say nothing about the cookies, so stopping for
+      // good would leave the plugin dead after Google recovers.
+      const reason = typeof body?.error === 'string' && body.error !== '' ? body.error : undefined
+      if (reason === undefined || TEMPORARY_OAUTH_ERRORS.has(reason)) {
+        throw new ApiParseError(`${sanitizeUrl(url)} returned no Google token (${reason ?? 'no reason given'})`)
+      }
       throw new AuthenticationError(
-        `Google rejected the sign-in${reason}. Copy a new Issue Token URL and Cookies as described in docs/AUTH.md.`,
+        `Google rejected the sign-in (${sanitizeString(reason)}). Copy a new Issue Token URL and Cookies as described in docs/AUTH.md.`,
         { status: 401 },
       )
     }

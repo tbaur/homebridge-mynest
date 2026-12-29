@@ -87,8 +87,10 @@ export function createPlatformStub(config: Partial<ResolvedConfig> = {}): MyNest
     Service,
     Characteristic,
     resolvedConfig: createResolvedConfig(config),
-    applyThermostatWrite: jest.fn(async () => null),
-    applyEcoWrite: jest.fn(async () => false),
+    isFeedLive: jest.fn(() => true),
+    isHouseEcoLive: jest.fn(() => true),
+    applyThermostatWrite: jest.fn(async (build: () => unknown) => build()),
+    applyEcoWrite: jest.fn(async () => undefined),
     applyGlobalEcoWrite: jest.fn(async () => false),
   } as unknown as MyNestPlatform
 }

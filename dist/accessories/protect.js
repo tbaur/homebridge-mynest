@@ -25,7 +25,9 @@
  * those fields are not read. Every Protect still publishes both sensors. A
  * missing number faults the sensor and does not write a clear. When REST later
  * goes stale, tiles stay published (so HomeKit rooms and automations survive)
- * but are marked inactive and faulted. See `docs/PROTOCOL.md`.
+ * but are marked inactive and faulted. A "clear" that nobody can vouch for any
+ * more answers "No Response", and an alarm stays an alarm until Nest reports a
+ * clear over a live feed. See `docs/PROTOCOL.md`.
  */
 var _a;
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -67,9 +69,9 @@ class ProtectAccessory extends base_1.NestAccessory {
      * Publish smoke and CO for every Protect.
      *
      * HAP defaults SmokeDetected to "not detected". A missing number therefore
-     * must not be written as a clear: the reader returns undefined, and the
-     * sensor is marked inactive and faulted. Services stay through REST outages
-     * so rooms and automations keep their targets.
+     * must not be written or read as a clear: a read fails, and the sensor is
+     * marked inactive and faulted. Services stay through REST outages so rooms
+     * and automations keep their targets.
      *
      * Each sensor is gated on its own reading. Nest returns different topaz
      * subsets per firmware, and a bucket carrying `smoke_status` without
@@ -81,11 +83,17 @@ class ProtectAccessory extends base_1.NestAccessory {
         const hasCarbonMonoxide = this.state.carbonMonoxide !== undefined;
         this.#smokeService = this.resolveService(HapService.SmokeSensor);
         this.#smokeService.setCharacteristic(Characteristic.Name, `${this.identity.name} Smoke`);
-        this.binder.bind(this.#smokeService, Characteristic.SmokeDetected, () => this.#toSmokeValue(this.state.smoke));
+        this.#bindAlarmLevel(this.#smokeService, Characteristic.SmokeDetected, () => this.state.smoke, {
+            clear: Characteristic.SmokeDetected.SMOKE_NOT_DETECTED,
+            detected: Characteristic.SmokeDetected.SMOKE_DETECTED,
+        });
         this.#bindAlarmHealth(this.#smokeService, () => this.#isLevelLive(this.state.smoke));
         this.#coService = this.resolveService(HapService.CarbonMonoxideSensor);
         this.#coService.setCharacteristic(Characteristic.Name, `${this.identity.name} CO`);
-        this.binder.bind(this.#coService, Characteristic.CarbonMonoxideDetected, () => this.#toCarbonMonoxideValue(this.state.carbonMonoxide));
+        this.#bindAlarmLevel(this.#coService, Characteristic.CarbonMonoxideDetected, () => this.state.carbonMonoxide, {
+            clear: Characteristic.CarbonMonoxideDetected.CO_LEVELS_NORMAL,
+            detected: Characteristic.CarbonMonoxideDetected.CO_LEVELS_ABNORMAL,
+        });
         this.#bindAlarmHealth(this.#coService, () => this.#isLevelLive(this.state.carbonMonoxide));
         // Battery lives on the alarm tiles. Those tiles always exist.
         this.removeService(HapService.Battery);
@@ -109,6 +117,42 @@ class ProtectAccessory extends base_1.NestAccessory {
             this.#didLogAlarmFeedStale = false;
             this.log.debug(`${this.identity.name}: smoke/CO live again`);
         }
+    }
+    /**
+     * Bind the alarm itself, mapping Nest's three-level scale onto HomeKit's two.
+     *
+     * Nest's middle level is a "heads up" — enough smoke to mention, not enough
+     * to sound the alarm. It is reported as detected anyway. On a life-safety
+     * device, an alert the user did not need is a far better failure than a real
+     * one HomeKit stayed quiet about.
+     *
+     * A clear is answered only while it is current. The Home app and automations
+     * can ignore the inactive and fault marks, and an old clear then passes for a
+     * house that somebody checked. A detected alarm is answered however old it
+     * is: a failed read would hide it, and in the accessory list HAP replaces a
+     * failed read with its default, which is a clear.
+     *
+     * Only a clear that Nest reports over a live feed ends an alarm. It does so
+     * for an offline Protect too, or HomeKit would show smoke for as long as the
+     * Protect stays away. The tile stays inactive and faulted.
+     */
+    #bindAlarmLevel(service, type, readLevel, values) {
+        const characteristic = service.getCharacteristic(type);
+        const isRaised = () => characteristic.value === values.detected;
+        const read = () => {
+            const level = readLevel();
+            if (level !== undefined && level !== 'ok') {
+                return values.detected;
+            }
+            if (isRaised() && !(level === 'ok' && this.isReadingCurrent('rest'))) {
+                return values.detected;
+            }
+            return level === undefined ? undefined : values.clear;
+        };
+        this.binder.bind(service, type, read, {
+            isCurrent: () => isRaised() || read() === values.detected || this.#isSourceCurrent('rest'),
+            unavailable: this.noResponse,
+        });
     }
     /**
      * A clear is live only while Nest has supplied a number, the REST feed is
@@ -149,7 +193,10 @@ class ProtectAccessory extends base_1.NestAccessory {
      * not reported it offline, and the REST feed is fresh.
      */
     #isAlarmReadingLive() {
-        return this.state.isOnline !== false && this.state.isAlarmFeedStale !== true && !this.isUnreported;
+        return this.state.isOnline !== false
+            && this.state.occupancySource === 'auto_away'
+            && this.state.isAlarmFeedStale !== true
+            && !this.isUnreported;
     }
     /**
      * Battery is reported on the smoke and CO tiles.
@@ -165,13 +212,19 @@ class ProtectAccessory extends base_1.NestAccessory {
      *
      * The setting, a real Nest verdict, and a last verdict held through a REST
      * outage all have to agree. A disabled setting leaves the service off even
-     * when Nest still has `auto_away`.
+     * when Nest still has `auto_away`. A sensor from before a restart stays while
+     * REST has not listed the house, because that is no verdict either way.
      */
     #isOccupancyPublished() {
-        return this.config.exposeProtectOccupancy
-            && this.state.isOccupied !== undefined
-            && (this.state.occupancySource === 'auto_away'
-                || this.state.occupancySource === 'unavailable_rest_stale');
+        const { isOccupied, occupancySource } = this.state;
+        if (!this.config.exposeProtectOccupancy) {
+            return false;
+        }
+        if (isOccupied === undefined) {
+            return occupancySource === 'unavailable_rest_stale'
+                && this.accessory.getService(this.platform.Service.OccupancySensor) !== undefined;
+        }
+        return occupancySource === 'auto_away' || occupancySource === 'unavailable_rest_stale';
     }
     /**
      * Publish occupancy only where Nest actually reports it.
@@ -220,7 +273,7 @@ class ProtectAccessory extends base_1.NestAccessory {
             ? undefined
             : this.state.isOccupied
                 ? Characteristic.OccupancyDetected.OCCUPANCY_DETECTED
-                : Characteristic.OccupancyDetected.OCCUPANCY_NOT_DETECTED);
+                : Characteristic.OccupancyDetected.OCCUPANCY_NOT_DETECTED, { isCurrent: () => this.#isSourceCurrent('rest'), unavailable: this.noResponse });
         this.#bindLiveness(service);
     }
     /**
@@ -230,55 +283,41 @@ class ProtectAccessory extends base_1.NestAccessory {
      * one: HomeKit defines the two separately, and adding the characteristic
      * where it does not belong makes HAP log a warning for every Protect in the
      * house at every startup.
+     *
+     * A missing reading adds no service and removes none. REST answers before
+     * Observe at every startup, so a Protect has no humidity at first, and
+     * removing the sensor then would drop its room and automations.
      */
     #bindTemperature() {
         const { Characteristic, Service: HapService } = this.platform;
-        if (!this.config.exposeProtectTemperature) {
+        if (this.config.exposeProtectTemperature === false) {
             this.removeService(HapService.TemperatureSensor);
             this.removeService(HapService.HumiditySensor);
             return;
         }
-        if (this.state.temperatureC === undefined) {
-            this.removeService(HapService.TemperatureSensor);
+        if (this.config.exposeProtectTemperature === undefined) {
+            return;
         }
-        else {
+        if (this.state.temperatureC !== undefined) {
             const service = this.resolveService(HapService.TemperatureSensor);
             service.setCharacteristic(Characteristic.Name, `${this.identity.name} Temperature`);
-            this.binder.bind(service, Characteristic.CurrentTemperature, () => this.state.temperatureC);
+            this.binder.bind(service, Characteristic.CurrentTemperature, () => this.state.temperatureC, {
+                isCurrent: () => this.#isSourceCurrent(this.state.temperatureSource),
+                unavailable: this.noResponse,
+            });
         }
-        if (this.state.humidity === undefined) {
-            this.removeService(HapService.HumiditySensor);
-            return;
+        if (this.state.humidity !== undefined) {
+            const humidity = this.resolveService(HapService.HumiditySensor);
+            humidity.setCharacteristic(Characteristic.Name, `${this.identity.name} Humidity`);
+            this.binder.bind(humidity, Characteristic.CurrentRelativeHumidity, () => this.state.humidity, {
+                isCurrent: () => this.#isSourceCurrent('observe'),
+                unavailable: this.noResponse,
+            });
         }
-        const humidity = this.resolveService(HapService.HumiditySensor);
-        humidity.setCharacteristic(Characteristic.Name, `${this.identity.name} Humidity`);
-        this.binder.bind(humidity, Characteristic.CurrentRelativeHumidity, () => this.state.humidity);
     }
-    /**
-     * Map Nest's three-level scale onto HomeKit's binary alarm.
-     *
-     * Nest's middle level is a "heads up" — enough smoke to mention, not enough
-     * to sound the alarm. It is reported as detected anyway. On a life-safety
-     * device, an alert the user did not need is a far better failure than a real
-     * one HomeKit stayed quiet about.
-     */
-    #toSmokeValue(level) {
-        const { Characteristic } = this.platform;
-        if (level === undefined) {
-            return undefined;
-        }
-        return level === 'ok'
-            ? Characteristic.SmokeDetected.SMOKE_NOT_DETECTED
-            : Characteristic.SmokeDetected.SMOKE_DETECTED;
-    }
-    #toCarbonMonoxideValue(level) {
-        const { Characteristic } = this.platform;
-        if (level === undefined) {
-            return undefined;
-        }
-        return level === 'ok'
-            ? Characteristic.CarbonMonoxideDetected.CO_LEVELS_NORMAL
-            : Characteristic.CarbonMonoxideDetected.CO_LEVELS_ABNORMAL;
+    /** Whether Nest can reach this Protect and the feed behind a reading is up. */
+    #isSourceCurrent(source) {
+        return this.state.isOnline !== false && this.isReadingCurrent(source);
     }
     #toLowBatteryValue() {
         return this.toLowBatteryValue(this.state.isBatteryLow);

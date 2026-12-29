@@ -24,7 +24,9 @@
  * those fields are not read. Every Protect still publishes both sensors. A
  * missing number faults the sensor and does not write a clear. When REST later
  * goes stale, tiles stay published (so HomeKit rooms and automations survive)
- * but are marked inactive and faulted. See `docs/PROTOCOL.md`.
+ * but are marked inactive and faulted. A "clear" that nobody can vouch for any
+ * more answers "No Response", and an alarm stays an alarm until Nest reports a
+ * clear over a live feed. See `docs/PROTOCOL.md`.
  */
 import type { PlatformAccessory } from 'homebridge';
 import type { NestDevice, ProtectState } from '../types/device';

@@ -81,9 +81,11 @@ export interface ResolvedConfig {
   cookies: string
   fieldTest: boolean
   allowThermostatControl: boolean
-  exposeGlobalEcoSwitch: boolean
+  /** `undefined` when the setting is neither true nor false. Nothing is removed then. */
+  exposeGlobalEcoSwitch: boolean | undefined
   exposeProtectOccupancy: boolean
-  exposeProtectTemperature: boolean
+  /** `undefined` when the setting is neither true nor false. Nothing is removed then. */
+  exposeProtectTemperature: boolean | undefined
   /** Matched against both the Observe resource id and the REST serial number. */
   ignoredDeviceIds: ReadonlySet<string>
   /** Seconds between health heartbeats; `0` disables. */

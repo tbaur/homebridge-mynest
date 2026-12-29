@@ -24,6 +24,12 @@ export interface DeviceSources {
   readonly rest: boolean
 }
 
+/** The feed a reading came from. */
+export type ReadingSource = 'observe' | 'rest'
+
+/** For each feed, whether readings that came from it are still current. */
+export type FeedCurrency = Readonly<Record<ReadingSource, boolean>>
+
 /** Stable identity for one physical Nest device. */
 export interface DeviceIdentity {
   /**
@@ -77,6 +83,8 @@ export interface ThermostatState {
    * Celsius. `TemperatureDisplayUnits` follows this field.
    */
   readonly displayUnit?: 'C' | 'F'
+  /** The feed these readings came from. Observe when absent. */
+  readonly readingSource?: ReadingSource
 }
 
 /** Nest's three-level alarm scale, shared by the smoke and CO sensors. */
@@ -101,9 +109,9 @@ export type OccupancySource =
   /** REST lists the Protect but omitted `auto_away` (no occupancy to publish). */
   | 'unavailable_no_auto_away'
   /**
-   * REST previously reported this Protect, but the REST feed is no longer
-   * trustworthy (breaker open, forbidden-dead, or stale). Last-known
-   * alarm/occupancy stay published and are marked inactive/faulted.
+   * The REST feed is not trustworthy (breaker open, forbidden-dead, stale, or
+   * it has not listed the house yet). Last-known alarm/occupancy stay published
+   * and are marked inactive/faulted.
    */
   | 'unavailable_rest_stale'
 
@@ -134,11 +142,16 @@ export interface ProtectState {
   readonly isOccupied?: boolean
   readonly occupancySource: OccupancySource
   readonly temperatureC?: number
+  /** The feed {@link temperatureC} came from. Observe when absent. */
+  readonly temperatureSource?: ReadingSource
+  /** Observe only. REST does not report it. */
   readonly humidity?: number
 }
 
 export interface TemperatureSensorState {
   readonly temperatureC?: number
+  /** The feed {@link temperatureC} came from. Observe when absent. */
+  readonly readingSource?: ReadingSource
   /** Percent, when Nest reports one. */
   readonly batteryLevel?: number
   readonly isBatteryLow?: boolean
