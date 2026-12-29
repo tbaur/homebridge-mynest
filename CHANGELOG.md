@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here. From the first release onward, [release-please](https://github.com/googleapis/release-please) owns this file — do not hand-edit version headings after `0.1.0` ships.
 
+## [3.0.6](https://github.com/tbaur/homebridge-mynest/compare/v3.0.5...v3.0.6) (2026-12-29)
+
+
+### Documentation
+
+* show the Certified by Homebridge badge ([#118](https://github.com/tbaur/homebridge-mynest/issues/118)) ([af416fa](https://github.com/tbaur/homebridge-mynest/commit/af416fa14732a3acd1d230bbf1ab3d22cc2118a4))
+
 ## [3.0.5](https://github.com/tbaur/homebridge-mynest/compare/v3.0.4...v3.0.5) (2026-12-29)
 
 
