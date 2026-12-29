@@ -29,6 +29,10 @@
   "bugs": {
     "url": "https://github.com/tbaur/homebridge-mynest/issues"
   },
+  "funding": {
+    "type": "github",
+    "url": "https://github.com/sponsors/tbaur"
+  },
   "homepage": "https://github.com/tbaur/homebridge-mynest#readme",
   "dependencies": {
     "protobufjs": "7.6.6"

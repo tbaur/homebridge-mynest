@@ -53,4 +53,10 @@ describe('plugin entry point', () => {
     expect(keywords).toContain('supports-hap')
     expect(keywords).not.toContain('supports-matter')
   })
+
+  it('has the donation link that the Homebridge UI shows', () => {
+    const { funding } = require('../../package.json') as { funding?: { type: string, url: string } }
+
+    expect(funding).toEqual({ type: 'github', url: 'https://github.com/sponsors/tbaur' })
+  })
 })
