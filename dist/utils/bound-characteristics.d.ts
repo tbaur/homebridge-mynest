@@ -57,8 +57,8 @@ export declare class CharacteristicBinder {
         /**
          * Throws when the reader has no value, or when {@link isCurrent} says that
          * its value is not current. The accessory list turns a throw into the
-         * characteristic default, so smoke and CO must not use this. They return
-         * null, and HAP keeps the cached value.
+         * characteristic default. For smoke and CO that is a clear, so a detected
+         * alarm must always count as current.
          */
         unavailable?: () => never;
         /**

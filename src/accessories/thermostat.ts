@@ -505,9 +505,7 @@ export class ThermostatAccessory extends NestAccessory<ThermostatState> {
    *
    * Prefer Nest's value, then the last one Nest sent since startup. Before Nest
    * has sent one, a read answers "No Response": what HAP holds then is its own
-   * default or a value from before the restart. CurrentTemperature is the
-   * exception on a new accessory, where HAP's untouched 0 °C is replaced with
-   * the fallback and that is what a read gets.
+   * default, the fallback, or a value from before the restart.
    */
   #bindRequired(
     type: Parameters<typeof this.binder.bind>[1],
@@ -540,8 +538,6 @@ export class ThermostatAccessory extends NestAccessory<ThermostatState> {
     const isUntouched = options.untouchedDefault !== undefined && current === options.untouchedDefault
     if (current === null || current === undefined || isUntouched) {
       characteristic.updateValue(fallback)
-      // The placeholder that a new accessory shows until its first reading.
-      hasReading = isUntouched
     }
   }
 

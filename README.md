@@ -23,7 +23,7 @@ Expose Nest thermostats, Nest Protect smoke/CO alarms, and Nest Temperature Sens
 ### Reliability
 - **Signs itself in:** copy two values from a browser once; the plugin renews its Nest session about every hour
 - **No accessory churn** on a cloud blip or a rejected sign-in. Devices leave HomeKit only after Nest-confirmed drops
-- **No old readings shown as current:** a thermostat, an Eco switch or a temperature sensor shows **No Response** after about five minutes without its Nest feed, and until Nest has reported it after a restart. Smoke and CO keep their last value and are marked inactive and faulted, see [Smoke and CO honesty](docs/README-DETAILED.md#smoke-and-co-honesty)
+- **No old readings shown as current:** a tile shows **No Response** when its Nest feed has been gone for minutes, and until Nest has reported it after a restart. A smoke or CO alarm that was already raised stays raised, see [Smoke and CO honesty](docs/README-DETAILED.md#smoke-and-co-honesty)
 - **Circuit breakers** on REST and Observe so a dead Nest edge fails fast
 - **Diagnostics** *(optional):* health heartbeats in the Homebridge log, with one warning when health becomes degraded
 - **PagerDuty** *(optional, off by default):* page when a Protect detects smoke or CO, the Protect alarm feed has been stale for 5 minutes, or the plugin has stopped because Google rejected the sign-in. Needs Node 22.13 or later. On an older Node 22 the plugin still runs and skips the page. See [PagerDuty](docs/README-DETAILED.md#pagerduty)
@@ -80,7 +80,7 @@ Thermostat control stays off until you enable **Allow thermostat control**. Opti
 | Nest device | HomeKit accessory | Notes |
 | --- | --- | --- |
 | Thermostat | Thermostat + Eco Mode switch | Observe is source of truth. Writes need `allowThermostatControl`. |
-| Nest Protect | Smoke + CO (+ optional occupancy / temp) | Smoke and CO stay published. A missing REST number faults that sensor. Occupancy is ~10-minute presence, not motion. |
+| Nest Protect | Smoke + CO (+ optional occupancy / temp) | Smoke and CO stay published. A missing REST number faults that sensor, which then shows No Response. Occupancy is ~10-minute presence, not motion. |
 | Temperature Sensor | Temperature Sensor | Battery + temperature. A missing temperature faults the sensor and shows No Response. |
 
 Cameras, doorbells, Yale locks, and Home/Away structure switches are out of scope.
@@ -112,9 +112,9 @@ The [detailed documentation](docs/README-DETAILED.md#full-configuration-referenc
 1. **Google sign-in was rejected:** the account signed out, its password changed, or a value was copied incompletely. Copy both values again ([docs/AUTH.md](docs/AUTH.md)).
 2. **Thermostat missing:** modern thermostats are Observe-only on some accounts. Enable `debug` for stream detail.
 3. **Eco / setpoint changes fail or snap back:** enable **Allow thermostat control**.
-4. **Protect smoke/CO shows a fault:** REST has not supplied that sensor's number, or the REST feed is stale. The tile stays. With `debug` on, a `REST topaz` line shows the raw `smoke_status` and `co_status` Nest sent.
+4. **Protect smoke/CO shows a fault or No Response:** REST has not supplied that sensor's number, or the REST feed is stale. The tile stays. With `debug` on, a `REST topaz` line shows the raw `smoke_status` and `co_status` Nest sent.
 5. **No occupancy, or a room that stays Occupied:** occupancy is Nest's `auto_away` inverted (false means Occupied), not motion. It is omitted for a battery Protect, when `auto_away` is missing, or when `exposeProtectOccupancy` is off. With occupancy off, the sensor is not on the Protect and the summary does not say Occupied. A stuck Occupied, while the sensor is published, is that boolean staying false. The Protect's summary line shows the change when it happens, such as `Zone One Protect: Smoke ok, CO ok, Occupied`.
-6. **No Response on a thermostat, an Eco switch or a temperature sensor:** Nest has not sent current data for it. It clears on its own when the connection is back. If it does not, look in the log for a rejected sign-in or an `Observe` warning.
+6. **No Response:** Nest has not sent current data for it. It clears on its own when the connection is back. If it does not, look in the log for a rejected sign-in or an `Observe` warning.
 
 The [full troubleshooting list](docs/README-DETAILED.md#troubleshooting) covers more cases, including a stuck Home app tile.
 

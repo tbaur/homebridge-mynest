@@ -636,6 +636,24 @@ describe('MyNestPlatform lifecycle', () => {
         expect(service.getCharacteristic(StatusFault).value).toBe(StatusFault.GENERAL_FAULT)
       }
     })
+
+    it('answers No Response for a clear from before the restart, and keeps an alarm', async () => {
+      const { CarbonMonoxideDetected, OccupancyDetected, SmokeDetected } = api.hap.Characteristic
+      const cached = cachedAccessory('PROTECT01', 'protect')
+      const smoke = cached.addService(api.hap.Service.SmokeSensor, 'Smoke').getCharacteristic(SmokeDetected)
+      const carbonMonoxide = cached.addService(api.hap.Service.CarbonMonoxideSensor, 'CO')
+        .getCharacteristic(CarbonMonoxideDetected)
+      const occupancy = cached.addService(api.hap.Service.OccupancySensor, 'Occupancy')
+        .getCharacteristic(OccupancyDetected)
+      carbonMonoxide.updateValue(CarbonMonoxideDetected.CO_LEVELS_ABNORMAL)
+      occupancy.updateValue(OccupancyDetected.OCCUPANCY_DETECTED)
+
+      await launch([cached])
+
+      await expect(smoke.handleGetRequest()).rejects.toBe(NO_RESPONSE)
+      await expect(occupancy.handleGetRequest()).rejects.toBe(NO_RESPONSE)
+      await expect(carbonMonoxide.handleGetRequest()).resolves.toBe(CarbonMonoxideDetected.CO_LEVELS_ABNORMAL)
+    })
   })
 
   describe('startup logging', () => {

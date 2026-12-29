@@ -66,6 +66,11 @@ const clear: ProtectState = {
   occupancySource: 'auto_away',
 }
 
+const request = (accessory: PlatformAccessory, service: unknown, type: unknown): Promise<unknown> => accessory
+  .getService(service as never)!
+  .getCharacteristic(type as never)
+  .handleGetRequest()
+
 describe('ProtectAccessory', () => {
   beforeEach(() => {
     ProtectAccessory.resetOccupancyHintForTests()
@@ -165,11 +170,45 @@ describe('ProtectAccessory', () => {
       .toBe(Characteristic.StatusFault.GENERAL_FAULT)
     expect(log.infos.join('\n')).toMatch(/no smoke\/CO reading yet/)
 
-    const smoke = accessory.getService(Service.SmokeSensor)!
-      .getCharacteristic(Characteristic.SmokeDetected)
-    await expect(smoke.handleGetRequest()).resolves.toBe(
-      Characteristic.SmokeDetected.SMOKE_NOT_DETECTED,
-    )
+    // HAP holds its own default here, "not detected", which nobody measured.
+    await expect(request(accessory, Service.SmokeSensor, Characteristic.SmokeDetected)).rejects.toBe(-70402)
+    await expect(request(accessory, Service.CarbonMonoxideSensor, Characteristic.CarbonMonoxideDetected))
+      .rejects.toBe(-70402)
+  })
+
+  describe('smoke, CO and occupancy that are not current', () => {
+    const readings = [
+      ['smoke', Service.SmokeSensor, Characteristic.SmokeDetected],
+      ['CO', Service.CarbonMonoxideSensor, Characteristic.CarbonMonoxideDetected],
+      ['occupancy', Service.OccupancySensor, Characteristic.OccupancyDetected],
+    ] as const
+
+    it.each(readings)('answers No Response, not the last clear, for %s while the feed is down', async (_, service, type) => {
+      const { accessory, platform } = build({ ...clear, isOccupied: false })
+      await expect(request(accessory, service, type)).resolves.toBe(0)
+
+      jest.mocked(platform.isFeedLive).mockReturnValue(false)
+      await expect(request(accessory, service, type)).rejects.toBe(-70402)
+
+      jest.mocked(platform.isFeedLive).mockReturnValue(true)
+      await expect(request(accessory, service, type)).resolves.toBe(0)
+    })
+
+    it.each(readings)('answers No Response for %s on a Protect that Nest cannot reach', async (_, service, type) => {
+      const { accessory } = build({ ...clear, isOnline: false })
+
+      await expect(request(accessory, service, type)).rejects.toBe(-70402)
+    })
+
+    it('keeps answering a detected alarm while the feed is down', async () => {
+      const { accessory, platform } = build({ ...clear, smoke: 'emergency', carbonMonoxide: 'warning' })
+      jest.mocked(platform.isFeedLive).mockReturnValue(false)
+
+      await expect(request(accessory, Service.SmokeSensor, Characteristic.SmokeDetected))
+        .resolves.toBe(Characteristic.SmokeDetected.SMOKE_DETECTED)
+      await expect(request(accessory, Service.CarbonMonoxideSensor, Characteristic.CarbonMonoxideDetected))
+        .resolves.toBe(Characteristic.CarbonMonoxideDetected.CO_LEVELS_ABNORMAL)
+    })
   })
 
   it('keeps a cached smoke detection when Nest later omits the number', async () => {
@@ -523,11 +562,6 @@ describe('ProtectAccessory', () => {
 
   describe('temperature and humidity readings that are not current', () => {
     const climate: ProtectState = { ...clear, temperatureC: 20.5, humidity: 45 }
-    const request = (accessory: PlatformAccessory, service: unknown, type: unknown): Promise<unknown> => accessory
-      .getService(service as never)!
-      .getCharacteristic(type as never)
-      .handleGetRequest()
-
     it('answers No Response while the feed is down', async () => {
       const { accessory, platform } = build(climate, { exposeProtectTemperature: true })
       jest.mocked(platform.isFeedLive).mockReturnValue(false)

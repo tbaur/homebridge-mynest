@@ -39,7 +39,7 @@ Two layers, meeting at the platform. Above it, accessories speak HomeKit. Below 
 - **Google account sign-in only.** The Issue Token URL is restricted to Google's issueToken endpoint, so the cookies go nowhere else. Sessions renew from the Nest token's expiry.
 - **Observe ∪ REST.** Neither transport is a superset; thermostats are Observe-first; Observe-only Protects must appear.
 - **Life-safety honesty.** No invented Protect all-clear or motion from unverified Observe fields.
-- **No old reading passes for a current one.** Thermostats, Eco switches and temperature sensors throw `HapStatusError` from `onGet` when the feed is down or Nest has not reported yet, and so does every cached accessory that has no handler. Smoke, CO and occupancy are marked inactive and faulted instead, because the accessory list turns a throw into HAP's default, which is a clear.
+- **No old reading passes for a current one.** Thermostats, Eco switches and temperature sensors throw `HapStatusError` from `onGet` when the feed is down or Nest has not reported yet, and so does every cached accessory that has no handler. Smoke, CO and occupancy do the same, and are marked inactive and faulted as well. A detected alarm never throws, because the accessory list turns a throw into HAP's default, which is a clear.
 - **A write that did not happen throws.** HAP stores the value of an `onSet` that resolves and sends it to every other phone. Refused by a setting is `NOT_ALLOWED_IN_CURRENT_STATE`; everything else is `SERVICE_COMMUNICATION_FAILURE`.
 - **HB2 update path.** Store getters; push with `updateValue(reader())` — never `getValue()`, never `updateValue(characteristic.value)`.
 - **Dependency-light.** Runtime dependency is `protobufjs` only; `fetch` and `http2` are Node built-ins.

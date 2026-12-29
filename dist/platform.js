@@ -948,10 +948,11 @@ class MyNestPlatform {
         const refuse = () => {
             throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
         };
-        const markedTypes = [
-            this.Service.SmokeSensor.UUID,
-            this.Service.CarbonMonoxideSensor.UUID,
-            this.Service.OccupancySensor.UUID,
+        const { SmokeDetected, CarbonMonoxideDetected, OccupancyDetected } = Characteristic;
+        const alarms = [
+            { service: this.Service.SmokeSensor, type: SmokeDetected, held: SmokeDetected.SMOKE_DETECTED },
+            { service: this.Service.CarbonMonoxideSensor, type: CarbonMonoxideDetected, held: CarbonMonoxideDetected.CO_LEVELS_ABNORMAL },
+            { service: this.Service.OccupancySensor, type: OccupancyDetected, held: undefined },
         ];
         // Set by the plugin rather than read from Nest, so they are never old.
         const fixedTypes = [Characteristic.Name.UUID, Characteristic.ChargingState.UUID];
@@ -959,12 +960,15 @@ class MyNestPlatform {
             if (service.UUID === this.Service.AccessoryInformation.UUID) {
                 continue;
             }
-            if (markedTypes.includes(service.UUID)) {
-                // Do not install a throwing getter. The accessory list catches that
-                // throw and substitutes the characteristic default, which is a clear.
+            const alarm = alarms.find((entry) => entry.service.UUID === service.UUID);
+            if (alarm) {
                 service.getCharacteristic(Characteristic.StatusActive).updateValue(false);
                 service.getCharacteristic(Characteristic.StatusFault)
                     .updateValue(Characteristic.StatusFault.GENERAL_FAULT);
+                // An alarm from before the restart keeps answering. The accessory list
+                // replaces a failed read with HAP's default, which is a clear.
+                const detected = service.getCharacteristic(alarm.type);
+                detected.onGet(() => (alarm.held !== undefined && detected.value === alarm.held ? alarm.held : refuse()));
                 continue;
             }
             for (const characteristic of service.characteristics) {

@@ -546,10 +546,13 @@ describe('ThermostatAccessory', () => {
     expect(read(Characteristic.CurrentTemperature)).toBe(19.5)
   })
 
-  it('does not publish HomeKit\'s 0 °C default before Nest reports a temperature', () => {
-    const { read } = build({})
+  it('answers No Response, not a made-up temperature, before Nest reports one', async () => {
+    const { accessory, read } = build({})
 
+    // Kept off HAP's 0 °C default, which would be a legal room temperature.
     expect(read(Characteristic.CurrentTemperature)).toBe(20)
+    await expect(accessory.getService(Service.Thermostat)!
+      .getCharacteristic(Characteristic.CurrentTemperature).handleGetRequest()).rejects.toBe(-70402)
   })
 
   it('publishes a real 0 °C and keeps it when the next reading is missing', () => {
