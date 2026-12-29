@@ -19,6 +19,13 @@ const hapActual = jest.requireActual('@homebridge/hap-nodejs') as {
 const hapPerms = hapActual.Perms
 const hapCategories = hapActual.Categories
 
+/** A HAP accessory with the rename method that Homebridge's `PlatformAccessory` adds. */
+export class FakePlatformAccessory extends Accessory {
+  updateDisplayName(name: string): void {
+    this.displayName = name
+  }
+}
+
 /** A Homebridge `API` double that records register / unregister / update. */
 export class FakeHomebridgeApi extends EventEmitter {
   readonly hap = {
@@ -30,7 +37,7 @@ export class FakeHomebridgeApi extends EventEmitter {
     HAPStatus: hapActual.HAPStatus,
     HapStatusError,
   }
-  readonly platformAccessory = Accessory
+  readonly platformAccessory = FakePlatformAccessory
   /** What `api.user.storagePath()` returns. Tests that write signals point it at a temp dir. */
   storagePath = '/nonexistent/homebridge-storage'
   readonly user = { storagePath: (): string => this.storagePath }

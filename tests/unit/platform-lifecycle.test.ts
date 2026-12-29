@@ -13,14 +13,14 @@
  * that flipped Off on every restart.
  */
 
-import { Accessory, uuid } from '@homebridge/hap-nodejs'
+import { uuid } from '@homebridge/hap-nodejs'
 import type { PlatformAccessory } from 'homebridge'
 import type { NestTransportOptions, TransportStatus } from '../../src/api/transport'
 import { decodeFrame } from '../../src/api/protobuf'
 import { AuthenticationError } from '../../src/errors'
 import { GLOBAL_ECO_DEVICE_ID, PLATFORM_NAME, UUID_PREFIX } from '../../src/settings'
 import type { BucketMap } from '../../src/types/nest'
-import { createHomebridgeLogging, FakeHomebridgeApi } from '../helpers/homebridge'
+import { createHomebridgeLogging, FakeHomebridgeApi, FakePlatformAccessory } from '../helpers/homebridge'
 import { TEST_SIGN_IN } from '../helpers/sign-in'
 import { buildFrame, heatingThermostatTraits, protectTraits } from '../helpers/observe-fixtures'
 
@@ -93,7 +93,7 @@ const SETTLE_MS = 750
 const thermostat = (id: string) => decodeFrame(buildFrame(heatingThermostatTraits(`DEVICE_${id}`))).traits
 
 function cachedAccessory(id: string, kind: 'thermostat' | 'protect'): PlatformAccessory {
-  const accessory = new Accessory(`Cached ${id}`, uuid.generate(`${UUID_PREFIX}${id}`)) as unknown as PlatformAccessory
+  const accessory = new FakePlatformAccessory(`Cached ${id}`, uuid.generate(`${UUID_PREFIX}${id}`)) as unknown as PlatformAccessory
   accessory.context = { deviceId: id, kind, displayName: `Cached ${id}` }
   return accessory
 }
@@ -257,7 +257,7 @@ describe('MyNestPlatform lifecycle', () => {
 
   describe('the house Eco switch', () => {
     function cachedEcoSwitch(isOn: boolean): PlatformAccessory {
-      const accessory = new Accessory(
+      const accessory = new FakePlatformAccessory(
         'Nest Eco Mode',
         uuid.generate(`${UUID_PREFIX}${GLOBAL_ECO_DEVICE_ID}`),
       ) as unknown as PlatformAccessory

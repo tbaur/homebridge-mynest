@@ -771,7 +771,7 @@ class MyNestPlatform {
         if (cached) {
             accessory = cached;
             accessory.context = context;
-            accessory.displayName = device.identity.name;
+            accessory.updateDisplayName(device.identity.name);
             accessory.category = category;
             this.api.updatePlatformAccessories([accessory]);
         }
@@ -1056,7 +1056,7 @@ class MyNestPlatform {
         }
         else {
             accessory.context = context;
-            accessory.displayName = displayName;
+            accessory.updateDisplayName(displayName);
             accessory.category = category;
             this.api.updatePlatformAccessories([accessory]);
         }

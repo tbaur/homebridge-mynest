@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type * as Sqlite from 'node:sqlite'
 
-import { Accessory, Characteristic, Service, uuid } from '@homebridge/hap-nodejs'
+import { Characteristic, Service, uuid } from '@homebridge/hap-nodejs'
 
 const Categories = (jest.requireActual('@homebridge/hap-nodejs') as {
   Categories: Record<string, number>
@@ -34,7 +34,7 @@ import {
   PLATFORM_NAME,
   UUID_PREFIX,
 } from '../../src/settings'
-import { createHomebridgeLogging, FakeHomebridgeApi } from '../helpers/homebridge'
+import { createHomebridgeLogging, FakeHomebridgeApi, FakePlatformAccessory } from '../helpers/homebridge'
 import { TEST_SIGN_IN } from '../helpers/sign-in'
 import {
   buildFrame,
@@ -396,7 +396,7 @@ describe('MyNestPlatform', () => {
       allowThermostatControl: true,
       exposeGlobalEcoSwitch: true,
     })
-    const orphan = new Accessory(
+    const orphan = new FakePlatformAccessory(
       'Orphan',
       uuid.generate(`${UUID_PREFIX}ORPHAN`),
     ) as unknown as PlatformAccessory
@@ -494,7 +494,7 @@ describe('MyNestPlatform', () => {
     // ghost below would never be unregistered. Pruning is the only observable
     // consequence, so it is what this asserts.
     const ghostUuid = uuid.generate(`${UUID_PREFIX}GHOST01`)
-    const ghost = new Accessory('Ghost Protect', ghostUuid) as unknown as PlatformAccessory
+    const ghost = new FakePlatformAccessory('Ghost Protect', ghostUuid) as unknown as PlatformAccessory
     ghost.context = { deviceId: 'GHOST01', kind: 'protect', displayName: 'Ghost Protect' }
 
     const platform = new MyNestPlatform(
@@ -703,7 +703,7 @@ describe('MyNestPlatform', () => {
 
   it('adopts a cached accessory instead of registering a duplicate', async () => {
     const cachedUuid = uuid.generate(`${UUID_PREFIX}${PROTECT_ID}`)
-    const cached = new Accessory('Zone One Protect', cachedUuid) as unknown as PlatformAccessory
+    const cached = new FakePlatformAccessory('Zone One Protect', cachedUuid) as unknown as PlatformAccessory
     cached.context = { deviceId: PROTECT_ID, kind: 'protect', displayName: 'Zone One Protect' }
 
     const platform = new MyNestPlatform(
@@ -725,9 +725,33 @@ describe('MyNestPlatform', () => {
     expect(api.updated).toContain(cached)
   })
 
+  it('renames a cached accessory when Nest reports a new name', async () => {
+    const cached = new FakePlatformAccessory('Old Name', uuid.generate(`${UUID_PREFIX}${PROTECT_ID}`))
+    const accessory = cached as unknown as PlatformAccessory
+    accessory.context = { deviceId: PROTECT_ID, kind: 'protect', displayName: 'Old Name' }
+    const rename = jest.spyOn(cached, 'updateDisplayName')
+
+    const platform = new MyNestPlatform(
+      log,
+      { platform: PLATFORM_NAME, ...TEST_SIGN_IN },
+      api.asApi(),
+    )
+    platform.configureAccessory(accessory)
+    api.emit('didFinishLaunching')
+    await Promise.resolve()
+    await Promise.resolve()
+    flushSync()
+
+    expect(rename).toHaveBeenCalledWith('Zone One Protect')
+    expect(cached.displayName).toBe('Zone One Protect')
+    expect(cached.getService(Service.AccessoryInformation)?.getCharacteristic(Characteristic.Name).value)
+      .toBe('Zone One Protect')
+    expect(api.registered).toHaveLength(0)
+  })
+
   it('does not remove stale accessories while Observe has never connected', async () => {
     const staleUuid = uuid.generate(`${UUID_PREFIX}GONE`)
-    const stale = new Accessory('Gone Thermostat', staleUuid) as unknown as PlatformAccessory
+    const stale = new FakePlatformAccessory('Gone Thermostat', staleUuid) as unknown as PlatformAccessory
     stale.context = { deviceId: 'GONE', kind: 'thermostat', displayName: 'Gone Thermostat' }
 
     const platform = new MyNestPlatform(
@@ -923,7 +947,7 @@ describe('MyNestPlatform', () => {
 
   it('does not prune while the opening Observe burst is still landing', async () => {
     const cachedUuid = uuid.generate(`${UUID_PREFIX}${THERMOSTAT_ID}`)
-    const cached = new Accessory('Zone One Thermostat', cachedUuid) as unknown as PlatformAccessory
+    const cached = new FakePlatformAccessory('Zone One Thermostat', cachedUuid) as unknown as PlatformAccessory
     cached.context = {
       deviceId: THERMOSTAT_ID,
       kind: 'thermostat',
@@ -960,7 +984,7 @@ describe('MyNestPlatform', () => {
 
   it('removes a never-seen cached accessory only after a second settled snapshot', async () => {
     const staleUuid = uuid.generate(`${UUID_PREFIX}GONE`)
-    const stale = new Accessory('Gone Protect', staleUuid) as unknown as PlatformAccessory
+    const stale = new FakePlatformAccessory('Gone Protect', staleUuid) as unknown as PlatformAccessory
     stale.context = { deviceId: 'GONE', kind: 'protect', displayName: 'Gone Protect' }
 
     const platform = new MyNestPlatform(
@@ -1006,7 +1030,7 @@ describe('MyNestPlatform', () => {
 
   it('faults a cached Protect before Nest has connected', async () => {
     const cachedUuid = uuid.generate(`${UUID_PREFIX}PROTECT01`)
-    const cached = new Accessory('Zone One Protect', cachedUuid) as unknown as PlatformAccessory
+    const cached = new FakePlatformAccessory('Zone One Protect', cachedUuid) as unknown as PlatformAccessory
     cached.context = { deviceId: 'PROTECT01', kind: 'protect', displayName: 'Zone One Protect' }
     const smoke = cached.addService(api.hap.Service.SmokeSensor)
     smoke.getCharacteristic(api.hap.Characteristic.SmokeDetected).updateValue(
@@ -1050,7 +1074,7 @@ describe('MyNestPlatform', () => {
     // devices. A config typo cannot warrant a more destructive response than a
     // revoked token, which deliberately keeps them.
     const staleUuid = uuid.generate(`${UUID_PREFIX}BAD`)
-    const stale = new Accessory('Stale', staleUuid) as unknown as PlatformAccessory
+    const stale = new FakePlatformAccessory('Stale', staleUuid) as unknown as PlatformAccessory
     stale.context = { deviceId: 'BAD', kind: 'protect', displayName: 'Stale' }
 
     const platform = new MyNestPlatform(
