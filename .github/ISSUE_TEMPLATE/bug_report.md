@@ -1,13 +1,13 @@
 ---
 name: Bug Report
-about: Report a bug to help us improve
+about: Something doesn't work the way it should
 title: '[Bug] '
 labels: bug
 assignees: ''
 ---
 
 ## Description
-A clear description of what the bug is.
+What's going wrong?
 
 ## Environment
 
@@ -23,26 +23,30 @@ A clear description of what the bug is.
 3.
 
 ## Expected Behavior
-What you expected to happen.
+What did you expect to happen?
 
 ## Actual Behavior
-What actually happened.
+What happened instead?
 
 ## Logs
+
+Before you paste the log, take out anything private:
+
+- the Issue Token URL and the Cookies
+- Nest accessToken / access_token values
+- Authorization: Basic headers and cztoken cookies
+- the numeric Nest userid
+- the full per-account transport_url
+- device serial numbers that you don't want to be public
 
 <details>
 <summary>Click to expand logs</summary>
 
 ```
-Paste relevant logs here. Redact any sensitive info before posting:
-- Nest accessToken / access_token values
-- Authorization: Basic headers and cztoken cookies
-- the numeric Nest userid
-- the full per-account transport_url
-- device serial numbers you do not want public
+Paste the log here
 ```
 
 </details>
 
 ## Additional Context
-Any other context about the problem. Note whether devices appear via REST, Observe, or both (the Homebridge log says when a device is added).
+Anything else that could help. If you know whether the device comes from REST, Observe, or both, please say so. The log line for a new device doesn't tell you, but `npm run verify` does if you have a git checkout. If you paste its output, take out the device names and ids first.

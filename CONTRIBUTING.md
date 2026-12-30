@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for interest in improving `homebridge-mynest`.
+Thanks for helping to improve `homebridge-mynest`.
 
 ## Development setup
 
@@ -12,17 +12,17 @@ npm run lint
 npm run typecheck
 ```
 
-See [DEVELOPMENT.md](DEVELOPMENT.md) for architecture and [RELEASING.md](RELEASING.md) for the release-please / npm Trusted Publishing flow.
+[DEVELOPMENT.md](DEVELOPMENT.md) explains the architecture, and [RELEASING.md](RELEASING.md) explains how releases work with release-please and npm Trusted Publishing.
 
 Use Conventional Commits (`feat:`, `fix:`, `docs:`, `test:`, `chore:`, …).
 
 ## Rules of the road
 
-- **Do not copy** code from `chrisjshull/homebridge-nest` or other Nest plugins. Reimplement from probes and Nest behaviour.
-- **Google account sign-in only.** Credentials come from the configured Issue Token URL and Cookies; nothing else is accepted.
-- **No secrets in the repo.** Use `.env` (gitignored) for live scripts; never commit tokens or probe captures that contain account data.
-- **Life-safety honesty.** Do not invent Protect all-clear or motion from unverified Observe fields.
-- **Homebridge 2 update path.** Use `CharacteristicBinder` / `updateValue(reader())` — never `getValue()` for pushes, never `updateValue(characteristic.value)`.
+- **Don't copy** code from `chrisjshull/homebridge-nest` or other Nest plugins. Write it yourself, from probes and from how Nest behaves.
+- **Google account sign-in only.** The credentials come from the Issue Token URL and the Cookies in the config. The plugin accepts nothing else.
+- **No secrets in the repo.** Use `.env` (gitignored) for the live scripts. Never commit tokens, or probe captures with account data in them.
+- **Life-safety honesty.** Don't make up a Protect all-clear, or motion, from Observe fields that nobody has verified.
+- **Homebridge 2 update path.** Use `CharacteristicBinder` / `updateValue(reader())`. Never use `getValue()` to push a value, and never `updateValue(characteristic.value)`.
 
 ## Live verification
 
@@ -32,10 +32,10 @@ cp .env.example .env
 npm run verify
 ```
 
-`verify` is read-only. Thermostat setpoint and Eco writes go through Nest BatchUpdateState (`encodeTargetTemperatureBatchUpdate` / `encodeEcoModeBatchUpdate`). Their encode shapes were established with a maintainer-only probe kit that is not part of this repository, so a change to either needs a live account to validate against — say so in the PR rather than relying on the unit tests alone.
+`verify` only reads. Changes to setpoints and Eco go through Nest BatchUpdateState (`encodeTargetTemperatureBatchUpdate` / `encodeEcoModeBatchUpdate`). The way these are encoded was worked out with a probe kit that only the maintainer has, and it isn't part of this repository. So if you change either one, somebody has to check it against a live account. Say so in the PR, and don't rely on the unit tests alone.
 
 ## Pull requests
 
-- Keep PRs focused
-- Include tests for behaviour changes
-- Update docs when user-facing semantics change (especially occupancy and smoke/CO). User-facing install stays in [README.md](README.md); options and troubleshooting live in [docs/README-DETAILED.md](docs/README-DETAILED.md).
+- Keep each PR to one thing.
+- Include tests if you change how something behaves.
+- Update the docs when something changes for users, especially occupancy and smoke/CO. The install steps for users stay in [README.md](README.md). Options and troubleshooting are in [docs/README-DETAILED.md](docs/README-DETAILED.md).
