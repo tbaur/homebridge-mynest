@@ -54,7 +54,7 @@ gh api -X POST repos/tbaur/homebridge-mynest/actions/runs/<RUN_ID>/approve
 - You have to do this for every release, and again each time release-please updates an open Release PR.
 - **If you merge without approving, the runs turn red.** They show up as `failure`, with no jobs and no logs. Nothing is broken. They just never ran.
 
-GitHub added this step when it [changed how pull requests from bots work](https://github.blog/changelog/2026-06-11-bot-created-pull-requests-can-run-workflows-if-approved/), and it reached these repos in late August 2026. It applies to branches in the same repository too, not just to forks, and there's no setting to turn it off. The only way around it is to open the Release PR as somebody else, which needs a GitHub App or a PAT. Neither is set up here, and approving each release is less work.
+GitHub added this step when it [changed how pull requests from bots work](https://github.blog/changelog/2026-06-11-bot-created-pull-requests-can-run-workflows-if-approved/), and it reached these repos in late August 2026. It applies to branches in the same repository too, not just to forks, and there's no setting in the repository to turn it off. The only way around it is to open the Release PR as somebody else, which needs a GitHub App or a PAT. Neither is set up here, and approving each release is less work.
 
 ## Branch protection
 

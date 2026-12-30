@@ -17,7 +17,7 @@ Neither transport has everything. On the account that was used to build this plu
 
 ## Accessory removal
 
-The plugin only unregisters a HomeKit accessory when Nest has confirmed that the device is gone. It never does that because a transport had an error, a breaker opened, or REST was ready before Observe at startup.
+The plugin only unregisters a HomeKit accessory when Nest has confirmed that the device is gone. A transport error, an open breaker, or a startup where REST is ready before Observe is never a reason to unregister one.
 
 | Signal | Behaviour |
 | --- | --- |
@@ -50,7 +50,7 @@ Any other failure doesn't stop the plugin, and it tries again. That includes:
 
 A sign-in is refused in a way that can pass when issueToken answers HTTP 403, or when the `/session` answer is missing a field or names a transport host that isn't Nest's. The plugin waits about a minute before the next sign-in at first, and doubles the wait each time, up to an hour. It logs the problem once, and uses the current session until its token expires. After that, readings turn into No Response, like in any outage.
 
-If the plugin can't use its config at startup, for example because the Issue Token URL or Cookies are missing or malformed, it also **keeps** the cached accessories, for the same reason. Otherwise, a typo, a half-edited `config.json`, or a truncated cookie would destroy every room assignment, scene membership, and automation target in the Home app. Fixing the config wouldn't bring them back, because HomeKit treats accessories that are registered again as new devices. A mistake in the config is less serious than a revoked sign-in, so it must not do more damage. The plugin logs why, and publishes nothing until you restart it with a config that it can use.
+If the plugin can't use its config at startup, for example because the Issue Token URL or Cookies are missing or malformed, it also **keeps** the cached accessories, for the same reason as after a rejected sign-in. Otherwise, a typo, a half-edited `config.json`, or a truncated cookie would destroy every room assignment, scene membership, and automation target in the Home app. Fixing the config wouldn't bring them back, because HomeKit treats accessories that are registered again as new devices. A mistake in the config is less serious than a revoked sign-in, so it must not do more damage. The plugin logs why, and publishes nothing until you restart it with a config that it can use.
 
 A failure at startup that can pass (DNS, TLS, a timeout, a 5xx) **isn't** fatal. The plugin tries again, and waits longer each time. `didFinishLaunching` only fires once, so without this, a machine that boots before its network is up would leave the plugin idle for as long as the process runs.
 
@@ -77,7 +77,7 @@ A failure at startup that can pass (DNS, TLS, a timeout, a 5xx) **isn't** fatal.
 - Later frames are trait snapshots and patches. Nest only sends what changed, so merge the patches into the state.
 - An open stream is often silent, so the age of a reading says nothing.
 
-What counts instead is the session. Each one opens with a snapshot, so a device's readings are current while a session that has named the device is open, and for 5 minutes after that session ends. After that, thermostats and temperature sensors answer `SERVICE_COMMUNICATION_FAILURE` to a HomeKit read, unless REST has a current reading of the device. For Eco switches, REST doesn't help, because it doesn't carry Eco. The plugin makes that choice again at the moment when a feed runs out.
+What counts instead is the session. Each one opens with a snapshot, so a device's readings are current while a session that has named the device is open, and for 5 minutes after that session ends. After that, thermostats and temperature sensors answer `SERVICE_COMMUNICATION_FAILURE` to a HomeKit read, unless REST has a current reading of the device. Eco switches give the same answer then, even if REST is up, because REST doesn't carry Eco. The plugin makes that choice again at the moment when a feed runs out.
 
 The plugin keeps all of this per device, because a reconnect after an outage can name only part of the house, and the rest then still has its readings from before. If a thermostat has sent `target_temperature_settings` before, it only counts as named once the session sends that trait again, because a temperature alone says nothing about the mode.
 
@@ -160,7 +160,7 @@ A write that overtakes another one also carries what that one asked for, so an "
 
 An answer can also be late or lost. So for a minute after the older write was sent, a report that shows exactly its values counts as its answer, unless the values were there before or another write of the plugin sent them too. If somebody turns the thermostat on at the wall in that minute, without another temperature, that causes the same report, and an "off" from HomeKit then wins.
 
-**Repeats.** A repeat leaves out what somebody else has changed since. The plugin can tell, because that's a value that none of its writes of the last minute found or sent. A repeat never switches on a thermostat that Nest reports as off, not even when an older "off" of the plugin is the reason. It gets one attempt, even when it's an "off", because somebody can have changed the thermostat by the time of a retry.
+**Repeats.** A repeat leaves out what somebody else has changed since. The plugin can tell, because that's a value that none of its writes of the last minute found or sent. A repeat never switches on a thermostat that Nest reports as off, not even when an older "off" of the plugin is the reason. A repeat gets one attempt, even when it's an "off", because somebody can have changed the thermostat by the time of a retry.
 
 **A setpoint together with Eco on.** This goes out as two requests at the same time. Each one is answered, and is no longer on its way, as soon as Nest answers it.
 

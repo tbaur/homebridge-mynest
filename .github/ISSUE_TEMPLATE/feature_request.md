@@ -22,7 +22,7 @@ Is there another way you've tried or thought about?
 - **Thermostat generation / model**: (e.g. Nest Learning 3rd gen, Thermostat E, Nest Thermostat 2020)
 - **Protect model**: (e.g. Topaz-2.7) and wired vs battery
 - **Temperature Sensor**: yes / no
-- **How Nest exposes it**: REST, Observe, or both, if you know (`npm run verify` shows it if you have a git checkout)
+- **How Nest exposes it**: REST, Observe, or both, if you know (`npm run verify` shows it if you have a git checkout, but take out the device names and ids before you paste its output)
 
 ## Additional Context
 Anything else that could help, such as screenshots or examples.

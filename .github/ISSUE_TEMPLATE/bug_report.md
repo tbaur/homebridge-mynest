@@ -49,4 +49,4 @@ Paste the log here
 </details>
 
 ## Additional Context
-Anything else that could help. If you know whether the device comes from REST, Observe, or both, please say so. The log line for a new device doesn't tell you, but `npm run verify` does if you have a git checkout.
+Anything else that could help. If you know whether the device comes from REST, Observe, or both, please say so. The log line for a new device doesn't tell you, but `npm run verify` does if you have a git checkout. If you paste its output, take out the device names and ids first.

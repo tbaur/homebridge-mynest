@@ -90,7 +90,7 @@ What you get instead is Nest's own view of whether somebody is there, from REST'
 
 The plugin adds the sensor when REST sends `auto_away` as true or false, and Nest doesn't report that the Protect runs on batteries. In these cases you don't get a sensor, because it would be stuck on an empty house:
 
-- The Protect runs on batteries. That means REST's `line_power_present` is false. If REST leaves that field out, it means that Observe has a `wall_power` trait that doesn't report `present`.
+- The Protect runs on batteries. The plugin knows that if REST's `line_power_present` is false, or, when REST leaves that field out, if Observe has a `wall_power` trait that doesn't report `present`.
 - REST lists the Protect, but leaves out `auto_away`.
 - The Protect is only in Observe, so there's no `auto_away` from REST. If the sensor is already in HomeKit, it stays and shows a fault while REST hasn't listed the house yet.
 - `exposeProtectOccupancy` is off.
@@ -130,7 +130,7 @@ You see No Response:
 - When Nest stops reporting the device, or reports a Protect offline. An offline Protect stays on No Response until Nest says that it's back.
 - While the plugin is stopped, because the sign-in was rejected or the plugin can't use the config.
 
-It goes away by itself when Nest reports again.
+**No Response** goes away by itself when Nest reports again.
 
 You won't notice a short drop, the new stream every half hour, or a session renewal, because they take less than five minutes. If both feeds report a device, the plugin reads it from the one that's up. If only REST carries a reading, the plugin allows about 13 minutes without an answer from Nest, because a quiet house can go up to 8 minutes without one.
 
@@ -160,7 +160,7 @@ Nest has two feeds, and neither one has everything:
 | REST `app_launch` + `/v5/subscribe` | Protect alarm state (`topaz`), structure/where, temperature sensors, and older thermostat buckets if the account has them |
 | Observe (HTTP/2) | The main source for newer thermostats, and the complete list of Protects |
 
-The plugin puts both lists together and records which feed each device came from. Each feed has its own circuit breaker. If Nest's servers keep answering with 5xx errors, or the network keeps failing, requests to that feed fail fast, and the plugin tries again after a short pause. It handles a rejected sign-in and HTTP 403 separately.
+The plugin puts both lists together and records which feed each device came from. REST and Observe have separate circuit breakers. If Nest's servers keep answering with 5xx errors, or the network keeps failing, requests to the affected feed fail fast, and the plugin tries again after a short pause. It handles a rejected sign-in and HTTP 403 separately.
 
 [DEVELOPMENT.md](../DEVELOPMENT.md) explains the architecture, and how updates reach HomeKit on Homebridge 2. [PROTOCOL.md](PROTOCOL.md) has the details of what goes over the wire.
 
@@ -202,7 +202,7 @@ The plugin only writes a signal once it knows its state, so a restart doesn't re
 ## Troubleshooting
 
 1. **Google sign-in was rejected.** The account was signed out, its password changed, Google ended the session, or part of a value was missing when you copied it. Copy both values again ([AUTH.md](AUTH.md)). If the log says that Nest would not issue a token, the account isn't an admin of the home. Make it an admin in the Google Home app, and restart Homebridge. If the log says `Google refused the sign-in for now`, or that Nest's session answer is missing something, the plugin hasn't stopped. It keeps trying, with at most an hour between tries, and logs `Sign-in works again` when that's over.
-2. **Thermostat missing.** On some accounts, newer thermostats are only in Observe. If Observe hasn't sent anything about a minute after startup, the plugin logs a warning. After that, it checks every five minutes, and warns if Observe still hasn't sent anything, or has been quiet for more than ten minutes. You see these warnings without `debug`. Set `debug: true` to see more about the stream. If you have a git checkout, you can also run `npm run verify` with your real account. See [DEVELOPMENT.md](../DEVELOPMENT.md).
+2. **Thermostat missing.** On some accounts, newer thermostats are only in Observe. About a minute after startup, the plugin logs a warning if Observe hasn't sent anything yet. After that, it checks every five minutes, and warns if Observe still hasn't sent anything, or has been quiet for more than ten minutes. You see these warnings without `debug`. Set `debug: true` to see more about the stream. If you have a git checkout, you can also run `npm run verify` with your real account. See [DEVELOPMENT.md](../DEVELOPMENT.md).
 3. **The thermostat is in Settings, but has no tile in a room.** In the Home app, remove the **MyNest** child bridge (or whatever you set as **Name**) and add it again. Then assign the rooms again. The Home app is stuck, and publishing the accessory again with the same UUID doesn't fix that.
 4. **Eco or setpoint changes fail or jump back.** Turn on **Allow thermostat control**. While it's off, the Home app still shows the controls, because the tiles need them, but the plugin refuses the change. If it's on and the log says that a change wasn't confirmed, Nest accepted the change but didn't report it back in time, so it may not have applied it.
 5. **A Protect shows a fault or No Response for smoke or CO.** REST doesn't have a number for that sensor yet, or the REST feed is stale. The tile stays. Turn on `debug`, and search the log for `REST topaz` to see the raw `smoke_status` and `co_status`.
