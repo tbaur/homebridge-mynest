@@ -30,7 +30,7 @@ What happened instead?
 
 ## Logs
 
-Before you paste the log, take out anything private:
+Paste only this plugin's lines, because Homebridge prints your HomeKit setup code when it starts. Before you paste them, take out anything private:
 
 - the Issue Token URL and the Cookies
 - Nest accessToken / access_token values
