@@ -1,28 +1,28 @@
 ---
 name: Feature Request
-about: Suggest an idea for this project
+about: Something you wish the plugin did
 title: '[Feature] '
 labels: enhancement
 assignees: ''
 ---
 
 ## Feature Description
-A clear description of the feature you'd like.
+What would you like the plugin to do?
 
 ## Use Case
-Why do you need this feature? What problem does it solve?
+Why do you need it, and what problem would it solve?
 
 ## Proposed Solution
-How do you think this could be implemented?
+Do you have an idea how it could work?
 
 ## Alternatives Considered
-Any alternative solutions you've considered.
+Is there another way you've tried or thought about?
 
 ## Device Information (if applicable)
 - **Thermostat generation / model**: (e.g. Nest Learning 3rd gen, Thermostat E, Nest Thermostat 2020)
 - **Protect model**: (e.g. Topaz-2.7) and wired vs battery
 - **Temperature Sensor**: yes / no
-- **How Nest exposes it**: REST, Observe, or both (check Homebridge discovery logs)
+- **How Nest exposes it**: REST, Observe, or both, if you know (`npm run verify` shows it if you have a git checkout)
 
 ## Additional Context
-Any other context, screenshots, or examples.
+Anything else that could help, such as screenshots or examples.

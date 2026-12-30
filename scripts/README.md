@@ -1,10 +1,10 @@
 # Scripts
 
-User-facing options: [docs/README-DETAILED.md](../docs/README-DETAILED.md). Sign-in values: [docs/AUTH.md](../docs/AUTH.md).
+The plugin's options are in [docs/README-DETAILED.md](../docs/README-DETAILED.md). [docs/AUTH.md](../docs/AUTH.md) shows you how to copy the sign-in values.
 
 | Script | Purpose |
 | --- | --- |
-| `verify.mjs` | Live read-only check of compiled `dist/` against a Google account |
+| `verify.mjs` | Checks the compiled `dist/` against a real Google account. It only reads |
 
 ```bash
 cp .env.example .env
@@ -12,6 +12,6 @@ cp .env.example .env
 npm run verify
 ```
 
-`npm run verify` builds first, so no separate `npm run build` is needed. Pass `--listen <seconds>` to hold the Observe stream open longer, or `--verbose` for per-trait detail.
+`npm run verify` builds first, so you don't need a separate `npm run build`. Add `--listen <seconds>` to keep the Observe stream open longer, or `--verbose` to see each trait.
 
-Never commit `.env` or paste the sign-in values into issues. `verify` does not write thermostat setpoints or modes.
+Never commit `.env`, and never paste the sign-in values into an issue. `verify` doesn't change thermostat setpoints or modes.

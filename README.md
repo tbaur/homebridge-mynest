@@ -8,40 +8,40 @@
 [![Homebridge](https://img.shields.io/badge/homebridge-2.x-purple)](https://homebridge.io)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-Expose Nest thermostats, Nest Protect smoke/CO alarms, and Nest Temperature Sensors in Apple HomeKit through Homebridge, signing in with a Google account.
+See your Nest thermostats, Nest Protect smoke and CO alarms, and Nest Temperature Sensors in Apple Home. This Homebridge plugin signs in with a Google account.
 
 ## Features
 
 ### Device Support
-- **Thermostats:** temperature, mode, activity, setpoints, humidity when Nest reports it, plus an Eco Mode switch per thermostat
-- **Optional house-wide Eco switch:** `exposeGlobalEcoSwitch`
-- **Thermostat writes:** mode, setpoints, and Eco only when **Allow thermostat control** is on (off by default)
-- **Nest Protect:** smoke and CO sensors on every Protect. A missing REST reading is a fault, not a missing tile. Battery-low status can still come from Observe. The smoke and CO tiles stay inactive while that sensor has no REST number or the REST feed is stale, including when Observe says the Protect is online
-- **Optional Protect occupancy and temperature**
-- **Temperature Sensors:** Nest Temperature Sensor (kryptonite) pucks
-- **Dual transport:** Nest REST subscribe merged with HTTP/2 Observe, so Observe-only devices still appear
+- **Thermostats:** temperature, mode, activity, setpoints, and humidity if Nest reports it. Each thermostat also gets an Eco Mode switch
+- **One Eco switch for the whole house,** if you want it: `exposeGlobalEcoSwitch`
+- **Changing a thermostat:** the plugin only sends mode, setpoint and Eco changes if you turn on **Allow thermostat control**. It's off by default
+- **Nest Protect:** every Protect gets a smoke sensor and a CO sensor. Both go by Nest's REST feed. If REST has no reading for one, that sensor shows a fault, but its tile doesn't go away. The tile stays inactive while the sensor has no REST number or the REST feed is stale, even if Nest's other feed, Observe, says the Protect is online. Observe can still tell you that the battery is low
+- **Protect occupancy and temperature,** both optional
+- **Temperature Sensors:** the Nest Temperature Sensor pucks, which Nest calls kryptonite
+- **Both Nest feeds:** the plugin merges REST subscribe with the HTTP/2 Observe stream, so a device that's only in Observe still shows up
 
 ### Reliability
-- **Signs itself in:** copy two values from a browser once; the plugin renews its Nest session about every hour
-- **No accessory churn** on a cloud blip or a rejected sign-in. Devices leave HomeKit only after Nest-confirmed drops
-- **No old readings shown as current:** a tile shows **No Response** when its Nest feed has been gone for minutes, and until Nest has reported it after a restart. A smoke or CO alarm that was already raised stays raised until Nest reports a clear, see [Smoke and CO honesty](docs/README-DETAILED.md#smoke-and-co-honesty)
-- **Circuit breakers** on REST and Observe so a dead Nest edge fails fast
-- **Diagnostics** *(optional):* health heartbeats in the Homebridge log, with one warning when health becomes degraded
-- **PagerDuty** *(optional, off by default):* page when a Protect detects smoke or CO, the Protect alarm feed has been stale for 5 minutes, or the plugin has stopped because Google rejected the sign-in. Needs Node 22.13 or later. On an older Node 22 the plugin still runs and skips the page. See [PagerDuty](docs/README-DETAILED.md#pagerduty)
+- **Signs itself in:** you copy two values from a browser once, and the plugin renews its Nest session about every hour
+- **Accessories stay in HomeKit** when the cloud has a short problem or the sign-in is rejected. A device only leaves HomeKit after Nest has confirmed that it's gone
+- **Old readings don't pass for current ones:** a tile shows **No Response** when its Nest feed has been gone for minutes, and after a restart until Nest has reported it. If a smoke or CO alarm was already raised, it stays raised until Nest reports a clear. See [Smoke and CO honesty](docs/README-DETAILED.md#smoke-and-co-honesty)
+- **Circuit breakers** on REST and Observe. If one of Nest's servers is down, requests to it fail fast
+- **Diagnostics** *(optional):* regular health lines in the Homebridge log, with one warning when health becomes degraded
+- **PagerDuty** *(optional, off by default):* pages you when a Protect detects smoke or CO, when the Protect alarm feed has been stale for 5 minutes, or when the plugin has stopped because Google rejected the sign-in. It needs Node 22.13 or later. On an older Node 22, the plugin still runs, but it doesn't page you. See [PagerDuty](docs/README-DETAILED.md#pagerduty)
 
 ### Quality
-- A per-area test coverage floor, and a CI step that fails if the suite leaks an open handle
-- **Built for Homebridge 2:** stored getters and `updateValue(...)`, not the removed `getValue()`
-- **Secret hygiene:** cookies, tokens, and the account email are redacted from logs
+- Each area of the code has a minimum test coverage, and a CI step fails if the test suite leaks an open handle
+- **Built for Homebridge 2:** it uses stored getters and `updateValue(...)`, because Homebridge 2 removed `getValue()`
+- **Secrets stay out of the log:** the plugin redacts cookies, tokens, and the account email
 - **No analytics**
 
-Every option, occupancy caveat, and troubleshooting step is in [Detailed documentation](docs/README-DETAILED.md).
+The [detailed documentation](docs/README-DETAILED.md) explains every option, what occupancy can and can't tell you, and how to fix problems.
 
 ## Quick Start
 
 ### 1. Install
 
-**Homebridge UI** (recommended): Plugins → Search `mynest` → Install
+In the **Homebridge UI** (recommended), open Plugins, search for `mynest`, and install it. Or run this:
 
 ```bash
 npm install -g homebridge-mynest
@@ -49,9 +49,9 @@ npm install -g homebridge-mynest
 
 ### 2. Copy the sign-in values
 
-Sign in at [home.nest.com](https://home.nest.com) with a dedicated Google account that is an admin of your home, and copy the **Issue Token URL** and the **Cookies** from the browser's developer tools. Steps and threat model: [docs/AUTH.md](docs/AUTH.md).
+Sign in at [home.nest.com](https://home.nest.com) with a Google account that you only use for Homebridge and that's an admin of your home. Then copy the **Issue Token URL** and the **Cookies** from the browser's developer tools. [docs/AUTH.md](docs/AUTH.md) shows you how, and explains the risk.
 
-Treat the Cookies like a password. They sign in to the whole Google account, which is why the account should be one used only for Homebridge.
+Treat the Cookies like a password. They sign in to the whole Google account, and that's why you should only use the account for Homebridge.
 
 ### 3. Configure
 
@@ -72,64 +72,64 @@ Use the Homebridge UI, or add the platform to `config.json`:
 
 ### 4. Restart Homebridge
 
-Thermostats, Protects, and temperature sensors appear in the Home app as Nest reports them. The log should show `Connected to Nest`, then one `Adding ...` line per device, then `Platform ready`.
+Thermostats, Protects, and temperature sensors appear in the Home app as Nest reports them. In the log, you should see `Connected to Nest`, one `Adding ...` line for each device, and `Platform ready`. The line for a thermostat can come after `Platform ready`, because Observe usually answers a little later than REST.
 
-Thermostat control stays off until you enable **Allow thermostat control**. Optionally enable **Expose global Eco switch**.
+You can't change a thermostat until you turn on **Allow thermostat control**. If you want one Eco switch for the whole house, turn on **Expose global Eco switch**.
 
 ## Supported Devices
 
 | Nest device | HomeKit accessory | Notes |
 | --- | --- | --- |
-| Thermostat | Thermostat + Eco Mode switch | Observe is source of truth. Writes need `allowThermostatControl`. |
-| Nest Protect | Smoke + CO (+ optional occupancy / temp) | Smoke and CO stay published. A missing REST number faults that sensor, which then shows No Response. Occupancy is ~10-minute presence, not motion. |
-| Temperature Sensor | Temperature Sensor | Battery + temperature. A missing temperature faults the sensor and shows No Response. |
+| Thermostat | Thermostat + Eco Mode switch | Observe is the main source. You can only make changes if `allowThermostatControl` is on. |
+| Nest Protect | Smoke + CO (+ optional occupancy / temp) | The smoke and CO sensors are always there. If REST has no number for one, that sensor shows a fault and No Response. Occupancy means that Nest saw somebody in the last ~10 minutes. It isn't motion. |
+| Temperature Sensor | Temperature Sensor | Battery and temperature. If the temperature is missing, the sensor shows a fault and No Response. |
 
-Cameras, doorbells, Yale locks, and Home/Away structure switches are out of scope.
+The plugin doesn't cover cameras, doorbells, Yale locks, or Home/Away structure switches.
 
 ## Configuration Options
 
-`name` is required by Homebridge verified plugins and identifies this instance in the logs (defaults to `MyNest`).
+Homebridge requires a `name` for verified plugins. It's how you recognize this plugin in the log, and it's `MyNest` unless you change it.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `name` | `MyNest` | Required. Plugin instance name in Homebridge logs. |
-| `issueToken` | — | Required. Issue Token URL from the Google sign-in. See [docs/AUTH.md](docs/AUTH.md). |
-| `cookies` | — | Required. Cookie header from the same sign-in. See [docs/AUTH.md](docs/AUTH.md). |
-| `allowThermostatControl` | `false` | Send mode/setpoint/Eco changes to Nest. While off, the plugin refuses them. |
-| `exposeGlobalEcoSwitch` | `false` | One switch that sets Eco on every thermostat. Writes still need `allowThermostatControl`. |
-| `exposeProtectOccupancy` | `true` | Occupancy from REST `auto_away` when that field is a boolean and the Protect is not reported as battery-powered. Unknown power does not hide a boolean Nest already sent. |
-| `exposeProtectTemperature` | `false` | Temperature/humidity measured by each Protect. |
-| `ignoredDeviceIds` | `[]` | Device IDs or serials to leave out of HomeKit. |
-| `fieldTest` | `false` | Use Nest field-test hosts. |
-| `diagnosticsInterval` | `0` | Seconds between health heartbeats; `0` off, else `30`–`86400`. |
-| `structuredLogs` | `false` | With diagnostics, also emit a JSON line. |
-| `pagerdutySignals` | `false` | Page through homebridge-pagerduty. Off until turned on. See [PagerDuty](docs/README-DETAILED.md#pagerduty). |
-| `debug` | `false` | Verbose logging; credentials are redacted. |
+| `name` | `MyNest` | Required. The name you see in the Homebridge log. |
+| `issueToken` | | Required. The Issue Token URL from the Google sign-in. See [docs/AUTH.md](docs/AUTH.md). |
+| `cookies` | | Required. The Cookie header from the same sign-in. See [docs/AUTH.md](docs/AUTH.md). |
+| `allowThermostatControl` | `false` | Sends mode, setpoint and Eco changes to Nest. While it's off, the plugin refuses them. |
+| `exposeGlobalEcoSwitch` | `false` | Adds one switch that sets Eco on every thermostat. To change anything with it, you also need `allowThermostatControl`. |
+| `exposeProtectOccupancy` | `true` | Adds an occupancy sensor to a Protect if REST sends its `auto_away` as true or false, and Nest doesn't report that it runs on batteries. If Nest doesn't say how the Protect is powered, you still get the sensor. |
+| `exposeProtectTemperature` | `false` | Adds the temperature and humidity that each Protect measures. |
+| `ignoredDeviceIds` | `[]` | Device IDs or serial numbers that you don't want in HomeKit. |
+| `fieldTest` | `false` | Uses Nest's field-test servers. |
+| `diagnosticsInterval` | `0` | How many seconds to wait between health lines, from `30` to `86400`. `0` turns them off. |
+| `structuredLogs` | `false` | If diagnostics are on, also logs a JSON line. |
+| `pagerdutySignals` | `false` | Pages you through homebridge-pagerduty. It's off until you turn it on. See [PagerDuty](docs/README-DETAILED.md#pagerduty). |
+| `debug` | `false` | Logs a lot more detail. The plugin still redacts your credentials. |
 
-The [detailed documentation](docs/README-DETAILED.md#full-configuration-reference) explains each option and what happens when REST or Observe is down.
+The [detailed documentation](docs/README-DETAILED.md#full-configuration-reference) explains each option, and what happens when REST or Observe is down.
 
 ## Not Working?
 
-1. **Google sign-in was rejected:** the account signed out, its password changed, or a value was copied incompletely. Copy both values again ([docs/AUTH.md](docs/AUTH.md)).
-2. **Thermostat missing:** modern thermostats are Observe-only on some accounts. Enable `debug` for stream detail.
-3. **Eco / setpoint changes fail or snap back:** enable **Allow thermostat control**.
-4. **Protect smoke/CO shows a fault or No Response:** REST has not supplied that sensor's number, or the REST feed is stale. The tile stays. With `debug` on, a `REST topaz` line shows the raw `smoke_status` and `co_status` Nest sent.
-5. **No occupancy, or a room that stays Occupied:** occupancy is Nest's `auto_away` inverted (false means Occupied), not motion. It is omitted for a battery Protect, when `auto_away` is missing, or when `exposeProtectOccupancy` is off. With occupancy off, the sensor is not on the Protect and the summary does not say Occupied. A stuck Occupied, while the sensor is published, is that boolean staying false. The Protect's summary line shows the change when it happens, such as `Zone One Protect: Smoke ok, CO ok, Occupied`.
-6. **No Response:** Nest has not sent current data for it. It clears on its own when Nest reports the device again. If it does not, look in the log for a rejected sign-in or an `Observe` warning.
+1. **Google sign-in was rejected:** the account was signed out, its password changed, or part of a value was missing when you copied it. Copy both values again ([docs/AUTH.md](docs/AUTH.md)).
+2. **A thermostat is missing:** on some accounts, newer thermostats are only in Observe. Turn on `debug` to see more about that stream.
+3. **Eco or setpoint changes fail or jump back:** turn on **Allow thermostat control**.
+4. **A Protect shows a fault or No Response for smoke or CO:** REST hasn't sent a number for that sensor, or the REST feed is stale. The tile stays. With `debug` on, a `REST topaz` line shows the raw `smoke_status` and `co_status` that Nest sent.
+5. **There's no occupancy sensor, or a room stays Occupied:** occupancy isn't motion. It's the opposite of Nest's `auto_away`, so false means Occupied. You don't get the sensor if the Protect runs on batteries, if `auto_away` is missing, or if `exposeProtectOccupancy` is off. When that setting is off, the Protect's summary line doesn't say Occupied either. If you do have the sensor and it's stuck on Occupied, `auto_away` is staying false. When occupancy changes, you see that in the Protect's summary line, such as `Zone One Protect: Smoke ok, CO ok, Occupied`.
+6. **No Response:** Nest hasn't sent current data for the device. It goes away by itself when Nest reports the device again. If it doesn't, look in the log for a rejected sign-in or an `Observe` warning.
 
-The [full troubleshooting list](docs/README-DETAILED.md#troubleshooting) covers more cases, including a stuck Home app tile.
+The [full troubleshooting list](docs/README-DETAILED.md#troubleshooting) covers more cases, including a tile that's stuck in the Home app.
 
 ## Security
 
-This plugin holds Google sign-in cookies in Homebridge's plaintext `config.json`. Anyone who can read that file can sign in to that Google account and control the home. Use a dedicated account, secure the host, sign the account out if the cookies may have leaked, and never paste them into issues or logs.
+Homebridge keeps this plugin's Google sign-in cookies in plain text in `config.json`. Anyone who can read that file can sign in to that Google account and control your home. Use an account that's only for Homebridge, and protect the machine that Homebridge runs on. If the cookies may have leaked, sign the account out. Never paste them into issues or logs.
 
 See [SECURITY.md](SECURITY.md) and [docs/AUTH.md](docs/AUTH.md).
 
 ## Requirements
 
 - **Homebridge 2.x**
-- **Node.js 22, 24, or 26.** PagerDuty signals need 22.13 or later; the rest of the plugin does not
-- A Google account that is an admin of the home with your Nest devices
+- **Node.js 22, 24, or 26.** PagerDuty signals need 22.13 or later, but the rest of the plugin doesn't
+- A Google account that's an admin of the home with your Nest devices
 
 ## More Info
 
