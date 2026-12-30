@@ -10,6 +10,10 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # Wait 3 days before proposing a new version, so a hijacked or broken
+    # release has time to be caught. Security updates skip this wait.
+    cooldown:
+      default-days: 3
     open-pull-requests-limit: 5
     commit-message:
       # A runtime dependency ships to users, so its update is a fix and makes a
@@ -49,6 +53,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 3
     open-pull-requests-limit: 5
     commit-message:
       prefix: "ci"
