@@ -38,11 +38,11 @@
     "protobufjs": "7.6.6"
   },
   "overrides": {
-    "js-yaml": "^4.3.1",
+    "js-yaml": "^4.3.3",
     "@homebridge/hap-nodejs": "$@homebridge/hap-nodejs",
     "deepmerge": "4.1.2",
     "handlebars": "^4.7.10",
-    "glob": "^14.0.6",
+    "glob": "^15.0.14",
     "minimatch": "^11.0.10"
   },
   "devDependencies": {
