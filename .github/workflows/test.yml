@@ -105,3 +105,25 @@ jobs:
     # advisories in development tools are left to Dependabot.
     - name: Audit all dependencies
       run: npm audit --audit-level=high
+
+  # The rules for main require this name. It waits for the other jobs, so they
+  # can change without a change to the rules. List every job that has to pass.
+  # GitHub skips a job when one that it needs fails, and counts the skip as a
+  # success, so this one always runs and reads the results itself.
+  tests-passed:
+    name: Tests passed
+    if: always()
+    needs: [ test, security ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - name: Require every job to succeed
+      env:
+        RESULTS: ${{ join(needs.*.result, ' ') }}
+      run: |
+        for result in $RESULTS; do
+          if [ "$result" != "success" ]; then
+            echo "::error::A job ended with result: $result"
+            exit 1
+          fi
+        done
